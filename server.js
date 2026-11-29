@@ -2591,7 +2591,7 @@ app.get('/akun', requireOwner, (req, res) => {
             const saldoMap={};
             (rows||[]).forEach(r=> saldoMap[r.account_type]=r.saldo);
             if(saldoMap['Kas'] && !saldoMap['Kas Kecil']) { saldoMap['Kas Kecil']=(saldoMap['Kas Kecil']||0)+saldoMap['Kas']; }
-            db.all("SELECT * FROM journals WHERE (description LIKE 'Transfer %' OR (description LIKE 'Setor Modal %' AND account_type != 'Modal')) ORDER BY date DESC, id DESC LIMIT 50", (e, history)=>{
+            db.all("SELECT * FROM journals WHERE (description LIKE 'Transfer %' OR (description LIKE 'Setor Modal %' AND account_type != 'Modal')) ORDER BY datetime(date) DESC, id DESC LIMIT 50", (e, history)=>{
                 const todayWita = getWitaTime().toISOString().slice(0, 10);
                 res.render('akun', { accounts, saldoMap, history: history||[], todayWita });
             });
@@ -3460,7 +3460,7 @@ app.get('/reports', requireOwner, (req, res) => {
             const totalPages = Math.max(1, Math.ceil(total / limitNum));
             const safePage = Math.min(pageNum, totalPages);
             const offset = (safePage - 1) * limitNum;
-            db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) ASC, id ASC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals) => {
+            db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) DESC, id DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals) => {
                 // Aggregate filtered (kas besar + kecil + QRIS + bank)
                 let fKas=0, fKasBesar=0, fKasKecil=0, fPendapatan=0, fBiaya=0;
                 const fAkunSaldo = {};
@@ -3478,7 +3478,7 @@ app.get('/reports', requireOwner, (req, res) => {
                     }
                 });
                 const fLaba=fPendapatan - fBiaya;
-                // Ledger: running balance per akun (filtered)
+                // Ledger: hitung saldo berjalan dari awal (terlama->terbaru), lalu balik ke terbaru->terlama untuk tampilan
                 const ledger={};
                 const sorted=[...(allJournals || [])].sort((a,b)=> (parseUtcTimestampMs(a.date) - parseUtcTimestampMs(b.date)) || (a.id - b.id));
                 sorted.forEach(j=>{
@@ -3490,6 +3490,9 @@ app.get('/reports', requireOwner, (req, res) => {
                     else delta=j.debit - j.credit;
                     const bal=prev+delta;
                     ledger[j.account_type].push({ ...j, balance: bal });
+                });
+                Object.keys(ledger).forEach(akun => {
+                    ledger[akun].reverse();
                 });
                 // P&L breakdown per kategori biaya (from expenses filtered)
                 let expWhere=[]; let expParams=[];
