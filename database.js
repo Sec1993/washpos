@@ -17,6 +17,15 @@ const db = new sqlite3.Database(dbPath, (err) => {
 
 // Intercept db.run untuk otomatis upload pos.db ke Supabase jika ada modifikasi data (write)
 const originalDbRun = db.run.bind(db);
+let activeTransactionDepth = 0;
+let txMutex = Promise.resolve();
+
+function triggerScheduleUploadOutsideTx() {
+    if (activeTransactionDepth === 0) {
+        cloudSync.scheduleUpload();
+    }
+}
+
 db.run = function(sql, ...args) {
     const isWrite = typeof sql === 'string' && /^\s*(INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP)\b/i.test(sql);
     let newArgs = [...args];
@@ -24,16 +33,94 @@ db.run = function(sql, ...args) {
         const originalCb = newArgs[newArgs.length - 1];
         newArgs[newArgs.length - 1] = function(err, ...cbArgs) {
             if (!err && isWrite) {
-                cloudSync.scheduleUpload();
+                triggerScheduleUploadOutsideTx();
             }
             return originalCb.apply(this, [err, ...cbArgs]);
         };
+        return originalDbRun(sql, ...newArgs);
     } else if (isWrite) {
-        const res = originalDbRun(sql, ...args);
-        cloudSync.scheduleUpload();
-        return res;
+        while (newArgs.length > 0 && newArgs[newArgs.length - 1] === undefined) {
+            newArgs.pop();
+        }
+        return originalDbRun(sql, ...newArgs, function(err) {
+            if (err) {
+                console.error('[DB Write Error]', err.message, '| SQL:', String(sql).slice(0, 120));
+            } else {
+                triggerScheduleUploadOutsideTx();
+            }
+        });
     }
     return originalDbRun(sql, ...newArgs);
+};
+
+function dbRunRaw(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        originalDbRun(sql, params, function(err) {
+            if (err) return reject(err);
+            resolve({ lastID: this ? this.lastID : null, changes: this ? this.changes : 0 });
+        });
+    });
+}
+
+function dbGetRaw(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        db.get(sql, params, (err, row) => {
+            if (err) return reject(err);
+            resolve(row);
+        });
+    });
+}
+
+function dbAllRaw(sql, params = []) {
+    return new Promise((resolve, reject) => {
+        db.all(sql, params, (err, rows) => {
+            if (err) return reject(err);
+            resolve(rows || []);
+        });
+    });
+}
+
+/**
+ * Jalankan beberapa operasi tulis secara berurutan dalam satu transaksi SQLite atomik
+ * yang dimutex di memori agar tidak saling menyela atau meninggalkan jurnal setengah jadi.
+ */
+db.runTransaction = function(workFn) {
+    const execute = async () => {
+        activeTransactionDepth += 1;
+        let begun = false;
+        let committed = false;
+        try {
+            await dbRunRaw('BEGIN IMMEDIATE');
+            begun = true;
+            const tx = {
+                _isTx: true,
+                run: (sql, params = []) => dbRunRaw(sql, params),
+                get: (sql, params = []) => dbGetRaw(sql, params),
+                all: (sql, params = []) => dbAllRaw(sql, params)
+            };
+            const result = await workFn(tx);
+            await dbRunRaw('COMMIT');
+            committed = true;
+            return result;
+        } catch (err) {
+            if (begun) {
+                try {
+                    await dbRunRaw('ROLLBACK');
+                } catch (rbErr) {
+                    console.error('[DB Rollback Error]', rbErr.message);
+                }
+            }
+            throw err;
+        } finally {
+            activeTransactionDepth = Math.max(0, activeTransactionDepth - 1);
+            if (committed && activeTransactionDepth === 0) {
+                cloudSync.scheduleUpload();
+            }
+        }
+    };
+    const queued = txMutex.then(execute, execute);
+    txMutex = queued.catch(() => {});
+    return queued;
 };
 
 db.serialize(() => {

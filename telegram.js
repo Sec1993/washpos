@@ -178,7 +178,7 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
         };
     }
 
-    const targetDate = date || new Date().toISOString().slice(0, 10);
+    const targetDate = date || new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
     const brandName = shopName || 'Prime Motowash';
 
     // Query data transaksi harian
@@ -191,7 +191,7 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
                 COALESCE(SUM(discount), 0) as total_diskon,
                 COUNT(CASE WHEN discount > 0 THEN 1 END) as total_promo_trx
             FROM sales 
-            WHERE date(date) = date(?)
+            WHERE date(datetime(date, '+8 hours')) = date(?)
         `, [targetDate], (err, sSummary) => {
             db.all(`
                 SELECT 
@@ -199,13 +199,13 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
                     COUNT(id) as count,
                     COALESCE(SUM(price), 0) as total
                 FROM sales
-                WHERE date(date) = date(?)
+                WHERE date(datetime(date, '+8 hours')) = date(?)
                 GROUP BY akun
             `, [targetDate], (err, sPayRows) => {
                 db.get(`
                     SELECT COALESCE(SUM(amount), 0) as total_expense
                     FROM expenses
-                    WHERE date(date) = date(?)
+                    WHERE date(datetime(date, '+8 hours')) = date(?)
                 `, [targetDate], (err, eSummary) => {
                     db.get(`
                         SELECT COALESCE(SUM(debit - credit), 0) as saldo_kas_kecil
@@ -223,7 +223,7 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
                                     COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as motor,
                                     COALESCE(SUM(sc.commission), 0) as komisi
                                 FROM sale_commissions sc
-                                WHERE date(sc.date) = date(?)
+                                WHERE date(datetime(sc.date, '+8 hours')) = date(?)
                                 GROUP BY sc.worker_name
                                 ORDER BY motor DESC
                             `, [targetDate], (err, wRows) => {

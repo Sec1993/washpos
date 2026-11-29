@@ -227,14 +227,55 @@ function calculateHaversineDistance(lat1, lon1, lat2, lon2) {
     return R * c;
 }
 
+function parseUtcTimestampMs(dateVal) {
+    if (!dateVal) return 0;
+    let str = String(dateVal).trim();
+    if (!str.includes('Z') && !str.includes('+')) {
+        str = str.replace(' ', 'T') + 'Z';
+    }
+    const ms = new Date(str).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Hitung saldo akun kas/bank/QRIS secara konsisten (menggabungkan 'Kas' lama ke 'Kas Kecil').
+ */
+async function getAccountSaldo(dbOrTx, accountName) {
+    const queryGet = (dbOrTx && dbOrTx._isTx)
+        ? (sql, params) => dbOrTx.get(sql, params)
+        : (sql, params) => new Promise((resolve, reject) => dbOrTx.get(sql, params, (e, r) => (e ? reject(e) : resolve(r))));
+    if (accountName === 'Kas Kecil') {
+        const row = await queryGet("SELECT COALESCE(SUM(debit - credit), 0) AS saldo FROM journals WHERE account_type IN ('Kas Kecil', 'Kas')", []);
+        return row ? Number(row.saldo || 0) : 0;
+    }
+    const row = await queryGet("SELECT COALESCE(SUM(debit - credit), 0) AS saldo FROM journals WHERE account_type = ?", [accountName]);
+    return row ? Number(row.saldo || 0) : 0;
+}
+
+/**
+ * Catat pasangan jurnal double-entry (Debit lalu Kredit) secara berurutan di dalam transaksi.
+ */
+async function recordDoubleEntryJournal(tx, { date = null, description, debitAccount, creditAccount, amount }) {
+    const ts = date || getCurrentUtcSqlTimestamp();
+    await tx.run(
+        "INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?, ?, ?, 0, ?)",
+        [ts, description, amount, debitAccount]
+    );
+    await tx.run(
+        "INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?, ?, 0, ?, ?)",
+        [ts, description, amount, creditAccount]
+    );
+}
+
 // Helper: Format Nomor Nota Kasir (Daily Reset, Date+Seq, or Global ID)
 function formatReceiptNumber(sale, dailySeq, format = 'daily') {
     const seq = dailySeq || 1;
     if (format === 'date_seq') {
-        const d = new Date(sale.date);
-        const yy = String(d.getFullYear()).slice(-2);
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
+        const ms = parseUtcTimestampMs(sale.date);
+        const dWita = ms ? new Date(ms + 8 * 3600 * 1000) : getWitaTime();
+        const yy = String(dWita.getUTCFullYear()).slice(-2);
+        const mm = String(dWita.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(dWita.getUTCDate()).padStart(2, '0');
         return `${yy}${mm}${dd}-${String(seq).padStart(3, '0')}`;
     }
     if (format === 'global') {
@@ -678,18 +719,18 @@ app.get('/', requireLogin, async (req, res) => {
             ] = await Promise.all([
                 new Promise(r => db.all("SELECT * FROM inventory WHERE COALESCE(min_stock,5) > 0 AND stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT * FROM journals", (e, rows) => r(rows || []))),
-                new Promise(r => db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(date)=date(?)", [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
-                new Promise(r => db.get("SELECT COALESCE(SUM(price),0) as omzet FROM sales WHERE date(date) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
-                new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(date)=date(?)", [today], (e, row) => r(row ? row.total : 0))),
+                new Promise(r => db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
+                new Promise(r => db.get("SELECT COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
+                new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, row) => r(row ? row.total : 0))),
                 new Promise(r => db.get("SELECT COUNT(*) as c FROM sales", (e, row) => r(row ? row.c : 0))),
                 new Promise(r => db.get("SELECT COUNT(*) as c FROM expenses", (e, row) => r(row ? row.c : 0))),
-                new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(date) >= date(?)", [firstDay], (e, row) => r(row ? row.total : 0))),
-                new Promise(r => db.all("SELECT date(date) as tgl, COUNT(*) as trx, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(date) >= date(?) GROUP BY date(date) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT date(date) as tgl, COALESCE(SUM(amount),0) as exp FROM expenses WHERE date(date) >= date(?) GROUP BY date(date) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT strftime('%H', date) as jam, COUNT(*) as count FROM sales WHERE date(date) >= date(?) GROUP BY jam ORDER BY jam ASC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, COALESCE(SUM(price), 0) as total FROM sales WHERE date(date) >= date(?) GROUP BY akun", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT sc.worker_name, COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as motor, COALESCE(SUM(sc.price), 0) as omzet, COALESCE(SUM(sc.commission), 0) as komisi FROM sale_commissions sc WHERE date(sc.date) >= date(?) GROUP BY sc.worker_name ORDER BY motor DESC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT service_name, price FROM sales WHERE date(date) >= date(?)", [dateFilter], (e, rows) => r(rows || [])))
+                new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.total : 0))),
+                new Promise(r => db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COUNT(*) as trx, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COALESCE(SUM(amount),0) as exp FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT strftime('%H', datetime(date, '+8 hours')) as jam, COUNT(*) as count FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY jam ORDER BY jam ASC", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, COALESCE(SUM(price), 0) as total FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY akun", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT sc.worker_name, COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as motor, COALESCE(SUM(sc.price), 0) as omzet, COALESCE(SUM(sc.commission), 0) as komisi FROM sale_commissions sc WHERE date(datetime(sc.date, '+8 hours')) >= date(?) GROUP BY sc.worker_name ORDER BY motor DESC", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT service_name, price FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [dateFilter], (e, rows) => r(rows || [])))
             ]);
 
             // Hitung saldo Kas, QRIS, & Bank
@@ -798,8 +839,8 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
 
     let where = [];
     let params = [];
-    if (from) { where.push("date(date) >= date(?)"); params.push(from); }
-    if (to) { where.push("date(date) <= date(?)"); params.push(to); }
+    if (from) { where.push("date(datetime(date, '+8 hours')) >= date(?)"); params.push(from); }
+    if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     if (search && String(search).trim()) {
         const s = `%${String(search).trim()}%`;
         where.push("(customer_name LIKE ? OR license_plate LIKE ? OR service_name LIKE ? OR worker_name LIKE ?)");
@@ -949,69 +990,80 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                 }
             }
 
-            db.serialize(() => {
+            try {
+                const txDate = getCurrentUtcSqlTimestamp();
                 const phoneNum = String(req.body.phone || '').trim();
-                db.run(`INSERT INTO sales (customer_name, license_plate, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, 
-                        [customer_name, license_plate, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl], function(err) {
-                    if (err) {
-                        console.error(err);
-                        cleanupFiles();
-                        return res.status(500).send('Gagal simpan penjualan: '+err.message+' <a href="/sales">Kembali</a>');
-                    }
-                    const saleId = this.lastID;
+                const layananDesc = serviceNames.length > 1 ? `(${serviceNames.join(' + ')})` : serviceNames[0];
+                const promoDesc = discount > 0 ? ` [${promoName} -Rp ${discount.toLocaleString('id-ID')}]` : '';
+                const journalDesc = `Pendapatan Jasa Cuci - Plat: ${license_plate} ${layananDesc}${promoDesc} → ${kasAkun}`;
+
+                const saleId = await db.runTransaction(async (tx) => {
+                    const saleRes = await tx.run(
+                        `INSERT INTO sales (customer_name, license_plate, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, date) 
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [customer_name, license_plate, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, txDate]
+                    );
+                    const newSaleId = saleRes.lastID;
 
                     // Rekam komisi per motor ke sale_commissions
                     if (motorWorkers.length > 0) {
                         const platTokens = license_plate.split('/').map(p => p.trim());
-                        motorWorkers.forEach((w, idx) => {
-                            const workerNameForSlot = (w || worker_name).trim();
+                        for (let idx = 0; idx < motorWorkers.length; idx++) {
+                            const workerNameForSlot = (motorWorkers[idx] || worker_name).trim();
                             const svcNameForSlot = cuciMotorServices[idx] || serviceNames[idx] || serviceNames[0];
                             const platForSlot = (motorPlats[idx] || platTokens[idx] || license_plate).trim();
                             const svcObj = serviceMap.get(svcNameForSlot);
                             const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
 
-                            db.run(
+                            await tx.run(
                                 `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-                                [saleId, idx + 1, platForSlot, svcNameForSlot, workerNameForSlot, commVal, priceVal]
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                                [newSaleId, idx + 1, platForSlot, svcNameForSlot, workerNameForSlot, commVal, priceVal, txDate]
                             );
-                        });
+                        }
 
                         // Rekam layanan tambahan (seperti Poles Helm) jika ada
                         const addonServices = serviceNames.filter(n => !/cuci\s+(motor|mobil)/i.test(n));
                         const fallbackAddonWorker = (req.body.addon_worker || motorWorkers[0] || worker_name).trim();
-                        addonServices.forEach(addonName => {
+                        for (const addonName of addonServices) {
                             const svcObj = serviceMap.get(addonName);
                             const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
-                            db.run(
+                            await tx.run(
                                 `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                                 VALUES (?, 0, '(Tambahan)', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-                                [saleId, addonName, fallbackAddonWorker, commVal, priceVal]
+                                 VALUES (?, 0, '(Tambahan)', ?, ?, ?, ?, ?)`,
+                                [newSaleId, addonName, fallbackAddonWorker, commVal, priceVal, txDate]
                             );
-                        });
+                        }
                     } else {
                         // Mode 1 Motor Biasa
-                        db.run(
+                        await tx.run(
                             `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                             VALUES (?, 1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-                            [saleId, license_plate, service_name, worker_name, totalKomisi, salePrice]
+                             VALUES (?, 1, ?, ?, ?, ?, ?, ?)`,
+                            [newSaleId, license_plate, service_name, worker_name, totalKomisi, salePrice, txDate]
                         );
                     }
 
-                    const layananDesc = serviceNames.length>1 ? `(${serviceNames.join(' + ')})` : serviceNames[0];
-                    const promoDesc = discount > 0 ? ` [${promoName} -Rp ${discount.toLocaleString('id-ID')}]` : '';
-                    db.run(`INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)`,
-                        [`Pendapatan Jasa Cuci - Plat: ${license_plate} ${layananDesc}${promoDesc} → ${kasAkun}`, salePrice, 0, kasAkun]);
-                    db.run(`INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)`,
-                        [`Pendapatan Jasa Cuci - Plat: ${license_plate} ${layananDesc}${promoDesc} → ${kasAkun}`, 0, salePrice, 'Pendapatan'], async () => {
-                            try { await cloudSync.uploadDbNow(); } catch (e) {}
-                            res.redirect('/receipt/' + saleId);
-                        });
+                    // Catat pasangan jurnal Kas/QRIS (Debit) dan Pendapatan (Kredit) dalam satu transaksi atomik
+                    await recordDoubleEntryJournal(tx, {
+                        date: txDate,
+                        description: journalDesc,
+                        debitAccount: kasAkun,
+                        creditAccount: 'Pendapatan',
+                        amount: salePrice
+                    });
+
+                    return newSaleId;
                 });
-            });
+
+                try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Sales] uploadDbNow error:', e.message); }
+                res.redirect('/receipt/' + saleId);
+            } catch (err) {
+                console.error('[POST /sales transaction error]', err);
+                cleanupFiles();
+                return res.status(500).send('Gagal menyimpan transaksi penjualan: ' + err.message + ' <a href="/sales">Kembali</a>');
+            }
         });
     });
 });
@@ -1037,9 +1089,9 @@ app.get('/receipt/:id', requireAdminOrOwner, (req, res) => {
                     return { name: item, price: itemPrice };
                 });
 
-                // Hitung nomor urutan transaksi pada tanggal tersebut (reset harian)
+                // Hitung nomor urutan transaksi pada tanggal tersebut (reset harian WITA)
                 db.get(
-                    "SELECT COUNT(*) as daily_seq FROM sales WHERE date(date) = date(?) AND id <= ?",
+                    "SELECT COUNT(*) as daily_seq FROM sales WHERE date(datetime(date, '+8 hours')) = date(datetime(?, '+8 hours')) AND id <= ?",
                     [sale.date, sale.id],
                     (err2, seqRow) => {
                         const dailySeq = (seqRow && seqRow.daily_seq) ? seqRow.daily_seq : 1;
@@ -1112,8 +1164,8 @@ app.get('/expenses', requireAdminOrOwner, (req, res) => {
     const limitNum = Math.min(50, Math.max(5, parseInt(limit) || 10));
     let where = [];
     let params = [];
-    if (from) { where.push("date(date) >= date(?)"); params.push(from); }
-    if (to) { where.push("date(date) <= date(?)"); params.push(to); }
+    if (from) { where.push("date(datetime(date, '+8 hours')) >= date(?)"); params.push(from); }
+    if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     if (search && String(search).trim()) {
         const s = `%${String(search).trim()}%`;
         where.push("(category LIKE ? OR description LIKE ? OR admin_name LIKE ?)");
@@ -1143,12 +1195,17 @@ app.post('/expenses', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCo
     const expenseAmount = parseRupiah(amount);
     let kasAkun = akun_kas && String(akun_kas).trim() ? String(akun_kas).trim() : 'Kas Kecil';
     if (req.session.user.role !== 'owner' && kasAkun !== 'Kas Kecil') kasAkun = 'Kas Kecil';
+    function cleanupExpenseFile() {
+        if (uploadedFile && uploadedFile.path) {
+            try { fs.unlinkSync(uploadedFile.path); } catch (e) {}
+        }
+    }
     if (!category) {
-        if (uploadedFile) { try { fs.unlinkSync(uploadedFile.path); } catch(e){} }
+        cleanupExpenseFile();
         return res.status(400).send('Validasi gagal: Kategori wajib dipilih. <a href="/expenses">Kembali</a>');
     }
     if (isNaN(expenseAmount) || expenseAmount < 1000) {
-        if (uploadedFile) { try { fs.unlinkSync(uploadedFile.path); } catch(e){} }
+        cleanupExpenseFile();
         return res.status(400).send('Validasi gagal: Nominal harus ≥ 1000 (boleh 50.000). <a href="/expenses">Kembali</a>');
     }
     const admin_name = req.session.user.username;
@@ -1159,72 +1216,74 @@ app.post('/expenses', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCo
     if (needStock) {
         stockQty = parseFloat(String(stock_qty).replace(',', '.'));
         if (isNaN(stockQty) || stockQty < 1) {
-            if (req.file) fs.unlinkSync(req.file.path);
+            cleanupExpenseFile();
             return res.status(400).send('Validasi gagal: Jumlah stok minimal 1. <a href="/expenses">Kembali</a>');
         }
     }
     // validasi akun kas ada + cek saldo Kas/Bank tidak minus
-    db.all('SELECT name FROM accounts', (e, accRows)=>{
-        const akunValid=new Set((accRows||[]).map(r=>r.name));
-        if(!akunValid.has(kasAkun)) kasAkun='Kas Kecil';
-        // cek saldo kas/bank/qris cukup (jangan minus)
-        db.get("SELECT COALESCE(SUM(debit - credit),0) as saldo FROM journals WHERE account_type=?", [kasAkun], (e, row)=>{
-            let saldo=row?row.saldo:0;
-            // Kas lama 'Kas' dianggap Kas Kecil
-            if(kasAkun==='Kas Kecil'){
-                db.get("SELECT COALESCE(SUM(debit - credit),0) as s FROM journals WHERE account_type='Kas'", (e2, r2)=>{
-                    saldo+= r2?r2.s:0;
-                    if(saldo < expenseAmount){
-                        if(req.file) fs.unlinkSync(req.file.path);
-                        return res.status(400).send(`Saldo ${kasAkun} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}, perlu Rp ${expenseAmount.toLocaleString('id-ID')}). <a href="/expenses">Kembali</a>`);
+    db.all('SELECT name FROM accounts', async (e, accRows)=>{
+        try {
+            const akunValid = new Set((accRows||[]).map(r=>r.name));
+            if(!akunValid.has(kasAkun)) kasAkun='Kas Kecil';
+            const preSaldo = await getAccountSaldo(db, kasAkun);
+            if (preSaldo < expenseAmount) {
+                cleanupExpenseFile();
+                return res.status(400).send(`Saldo ${kasAkun} tidak cukup (Rp ${preSaldo.toLocaleString('id-ID')}, perlu Rp ${expenseAmount.toLocaleString('id-ID')}). <a href="/expenses">Kembali</a>`);
+            }
+
+            let finalPhoto = photo;
+            if (uploadedFile) {
+                const remoteName = 'nota/' + uploadedFile.filename;
+                const cloudUrl = await uploadToSupabase(uploadedFile.path, remoteName, uploadedFile.mimetype);
+                if (cloudUrl) finalPhoto = cloudUrl;
+            }
+
+            await db.runTransaction(async (tx) => {
+                const saldo = await getAccountSaldo(tx, kasAkun);
+                if (saldo < expenseAmount) {
+                    const errSaldo = new Error(`Saldo ${kasAkun} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}, perlu Rp ${expenseAmount.toLocaleString('id-ID')}).`);
+                    errSaldo.statusCode = 400;
+                    throw errSaldo;
+                }
+
+                const txDate = getCurrentUtcSqlTimestamp();
+                await tx.run(
+                    `INSERT INTO expenses (category, amount, description, photo, admin_name, date) VALUES (?, ?, ?, ?, ?, ?)`,
+                    [category, expenseAmount, description, finalPhoto, admin_name, txDate]
+                );
+
+                await recordDoubleEntryJournal(tx, {
+                    date: txDate,
+                    description: `Biaya Operasional - ${category}: ${description} ← ${kasAkun}`,
+                    debitAccount: 'Biaya',
+                    creditAccount: kasAkun,
+                    amount: expenseAmount
+                });
+
+                if (needStock) {
+                    const invRow = await tx.get("SELECT * FROM inventory WHERE id=?", [stock_item_id]);
+                    if (invRow) {
+                        const before = Number(invRow.stock || 0);
+                        const after = before + stockQty;
+                        await tx.run("UPDATE inventory SET stock=? WHERE id=?", [after, stock_item_id]);
+                        await tx.run(
+                            "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, date) VALUES (?,?,?,?,?,?,?,?)",
+                            [stock_item_id, invRow.name, 'in', stockQty, before, after, admin_name, txDate]
+                        );
                     }
-                    doInsert();
-                });
-            } else {
-                if(saldo < expenseAmount){
-                    if(req.file) fs.unlinkSync(req.file.path);
-                    return res.status(400).send(`Saldo ${kasAkun} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}, perlu Rp ${expenseAmount.toLocaleString('id-ID')}). <a href="/expenses">Kembali</a>`);
                 }
-                doInsert();
+            });
+
+            try { await cloudSync.uploadDbNow(); } catch (errSync) { console.error('[Expenses] uploadDbNow error:', errSync.message); }
+            res.redirect('/expenses');
+        } catch (errTx) {
+            cleanupExpenseFile();
+            if (errTx && errTx.statusCode === 400) {
+                return res.status(400).send(`${errTx.message} <a href="/expenses">Kembali</a>`);
             }
-            async function doInsert(){
-                let finalPhoto = photo;
-                if(req.file){
-                    const remoteName = 'nota/' + req.file.filename;
-                    const cloudUrl = await uploadToSupabase(req.file.path, remoteName, req.file.mimetype);
-                    if(cloudUrl) finalPhoto = cloudUrl;
-                }
-                db.serialize(()=>{
-                    db.run(`INSERT INTO expenses (category, amount, description, photo, admin_name) VALUES (?, ?, ?, ?, ?)`,
-                        [category, expenseAmount, description, finalPhoto, admin_name], async function(err){
-                        if(err){
-                            if(req.file) fs.unlinkSync(req.file.path);
-                            return res.status(500).send('Gagal simpan pengeluaran: '+err.message+' <a href="/expenses">Kembali</a>');
-                        }
-                        db.run(`INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)`,
-                            [`Biaya Operasional - ${category}: ${description} ← ${kasAkun}`, expenseAmount, 0, 'Biaya']);
-                        db.run(`INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)`,
-                            [`Biaya Operasional - ${category}: ${description} ← ${kasAkun}`, 0, expenseAmount, kasAkun]);
-                        if(needStock){
-                            db.get("SELECT * FROM inventory WHERE id=?", [stock_item_id], (e,row)=>{
-                                if(!row) return res.redirect('/expenses');
-                                const before=row.stock; const after=before+stockQty;
-                                db.run("UPDATE inventory SET stock=? WHERE id=?", [after, stock_item_id], ()=>{
-                                    db.run("INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name) VALUES (?,?,?,?,?,?,?)",
-                                        [stock_item_id, row.name, 'in', stockQty, before, after, admin_name], async ()=> {
-                                            try { await cloudSync.uploadDbNow(); } catch (e) {}
-                                            res.redirect('/expenses');
-                                        });
-                                });
-                            });
-                        } else {
-                            try { await cloudSync.uploadDbNow(); } catch (e) {}
-                            res.redirect('/expenses');
-                        }
-                    });
-                });
-            }
-        });
+            console.error('[POST /expenses transaction error]', errTx);
+            return res.status(500).send('Gagal simpan pengeluaran: ' + errTx.message + ' <a href="/expenses">Kembali</a>');
+        }
     });
 });
 
@@ -2566,22 +2625,26 @@ app.post('/akun/edit', requireOwner, (req, res) => {
         if (!old) return res.status(404).send('Akun tidak ditemukan <a href="/akun">Kembali</a>');
         if (old.name===name.trim() && old.type===t) return res.redirect('/akun');
         // cek duplikat nama
-        db.get("SELECT id FROM accounts WHERE name=? AND id != ?", [name.trim(), id], (e, dup)=>{
+        db.get("SELECT id FROM accounts WHERE name=? AND id != ?", [name.trim(), id], async (e, dup)=>{
             if (dup) return res.status(400).send('Nama akun sudah ada (unik) <a href="/akun">Kembali</a>');
             const oldName=old.name;
             const newName=name.trim();
-            db.run("UPDATE accounts SET name=?, type=? WHERE id=?", [newName, t, id], (err)=>{
-                if (err) return res.status(500).send('Gagal update akun <a href="/akun">Kembali</a>');
-                // update jurnal agar saldo ikut pindah ke nama baru — bypass trigger via temp disable
-                db.run("DROP TRIGGER IF EXISTS no_update_journal", ()=>{
-                    db.run("UPDATE journals SET account_type=? WHERE account_type=?", [newName, oldName], ()=>{
-                        db.run(`CREATE TRIGGER IF NOT EXISTS no_update_journal BEFORE UPDATE ON journals BEGIN SELECT RAISE(ABORT, 'Jurnal tidak boleh diupdate - gunakan reversal'); END;`, async ()=>{
-                            try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Akun] uploadDbNow error:', e.message); }
-                            res.redirect('/akun');
-                        });
-                    });
+            try {
+                await db.runTransaction(async (tx) => {
+                    await tx.run("UPDATE accounts SET name=?, type=? WHERE id=?", [newName, t, id]);
+                    await tx.run("DROP TRIGGER IF EXISTS no_update_journal");
+                    try {
+                        await tx.run("UPDATE journals SET account_type=? WHERE account_type=?", [newName, oldName]);
+                    } finally {
+                        await tx.run(`CREATE TRIGGER IF NOT EXISTS no_update_journal BEFORE UPDATE ON journals BEGIN SELECT RAISE(ABORT, 'Jurnal tidak boleh diupdate - gunakan reversal'); END;`);
+                    }
                 });
-            });
+                try { await cloudSync.uploadDbNow(); } catch (errSync) { console.error('[Akun] uploadDbNow error:', errSync.message); }
+                res.redirect('/akun');
+            } catch (errTx) {
+                console.error('[POST /akun/edit error]', errTx);
+                return res.status(500).send('Gagal update akun: ' + errTx.message + ' <a href="/akun">Kembali</a>');
+            }
         });
     });
 });
@@ -2818,8 +2881,8 @@ app.get('/komisi', requireOwner, async (req, res) => {
             });
             allLateRows.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
 
-            // 2. Hitung Komisi & Unit Motor dari Sales per Karyawan (Query sale_commissions)
-            let whereComm = ["date(sc.date) >= date(?)", "date(sc.date) <= date(?)"];
+            // 2. Hitung Komisi & Unit Motor dari Sales per Karyawan (Query sale_commissions WITA)
+            let whereComm = ["date(datetime(sc.date, '+8 hours')) >= date(?)", "date(datetime(sc.date, '+8 hours')) <= date(?)"];
             let paramsComm = [from, to];
             if (worker && worker.trim() && worker !== 'all') {
                 whereComm.push("LOWER(TRIM(sc.worker_name)) = LOWER(TRIM(?))");
@@ -3154,84 +3217,71 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
     const nowWita = getWitaTime();
     const nowStr = nowWita.toISOString().slice(0, 19).replace('T', ' ');
 
-    // Validasi akun kas valid
-    db.all("SELECT name FROM accounts", (errAcc, accRows) => {
-        const validAccNames = new Set((accRows || []).map(a => a.name));
-        if (!validAccNames.has(account)) account = 'Kas Kecil';
+    // Validasi akun kas valid & eksekusi pembayaran gaji dalam satu transaksi atomik
+    db.all("SELECT name FROM accounts", async (errAcc, accRows) => {
+        try {
+            const validAccNames = new Set((accRows || []).map(a => a.name));
+            if (!validAccNames.has(account)) account = 'Kas Kecil';
 
-        // Cek saldo kas cukup sebelum membayar gaji
-        db.get("SELECT COALESCE(SUM(debit - credit), 0) as saldo FROM journals WHERE account_type = ?", [account], (errSaldo, rowSaldo) => {
-            let currentSaldo = rowSaldo ? rowSaldo.saldo : 0;
+            const komisiUnitLabel = numTotalContent > 0
+                ? (numTotalMotor > 0 ? `${numTotalMotor} motor, ${numTotalContent} konten` : `${numTotalContent} konten`)
+                : `${numTotalMotor} motor`;
+            const lateNotePart = numLateFine > 0 ? `, Denda telat: -Rp ${numLateFine.toLocaleString('id-ID')}` : '';
+            const desc = `Gaji & Komisi: ${worker_name.trim()} (${numDays} hari hadir, ${komisiUnitLabel}${lateNotePart}) - Periode ${period_from} s/d ${period_to}`;
 
-            const executePayment = () => {
-                const komisiUnitLabel = numTotalContent > 0
-                    ? (numTotalMotor > 0 ? `${numTotalMotor} motor, ${numTotalContent} konten` : `${numTotalContent} konten`)
-                    : `${numTotalMotor} motor`;
-                const lateNotePart = numLateFine > 0 ? `, Denda telat: -Rp ${numLateFine.toLocaleString('id-ID')}` : '';
-                const desc = `Gaji & Komisi: ${worker_name.trim()} (${numDays} hari hadir, ${komisiUnitLabel}${lateNotePart}) - Periode ${period_from} s/d ${period_to}`;
-
-                db.serialize(() => {
-                    // 1. Catat ke tabel expenses (kategori 'Gaji')
-                    db.run("INSERT INTO expenses (category, amount, description, photo, admin_name) VALUES (?, ?, ?, ?, ?)",
-                        ['Gaji', numTotalPaid, desc, null, currentUser],
-                        function(errExp) {
-                            if (errExp) {
-                                console.error('[Payroll Error expenses]', errExp);
-                                return res.status(500).send('Gagal mencatat pengeluaran gaji: ' + errExp.message + ' <a href="/komisi">Kembali</a>');
-                            }
-                            const expenseId = this ? this.lastID : null;
-
-                            // 2. Catat ke pembukuan jurnal umum (double-entry bookkeeping) jika nominal > 0
-                            if (numTotalPaid > 0) {
-                                db.run("INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)",
-                                    [`Beban Gaji & Komisi: ${worker_name.trim()} ← ${account}`, numTotalPaid, 0, 'Biaya']);
-                                db.run("INSERT INTO journals (description, debit, credit, account_type) VALUES (?, ?, ?, ?)",
-                                    [`Beban Gaji & Komisi: ${worker_name.trim()} ← ${account}`, 0, numTotalPaid, account]);
-                            }
-
-                            // 3. Simpan ke payroll_records
-                            db.run(`INSERT INTO payroll_records (
-                                worker_name, period_from, period_to, days_present, daily_rate, 
-                                total_daily_salary, total_motor, total_commission, bonus, kasbon, 
-                                late_count, late_minutes, late_fine,
-                                total_paid, status, paid_at, paid_by, akun_kas, expense_id, notes
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
-                                [
-                                    worker_name.trim(), period_from, period_to, numDays, numRate, 
-                                    numDailySalary, numTotalMotor, numCommission, numBonus, numKasbon, 
-                                    numLateCount, numLateMinutes, numLateFine,
-                                    numTotalPaid, nowStr, currentUser, account, expenseId, notes || ''
-                                ],
-                                (errPay) => {
-                                    if (errPay) {
-                                        console.error('[Payroll Error payroll_records]', errPay);
-                                        return res.status(500).send('Gagal menyimpan slip payroll: ' + errPay.message + ' <a href="/komisi">Kembali</a>');
-                                    }
-                                    cloudSync.uploadDbNow().catch(()=>{});
-                                    res.redirect(`/komisi?from=${period_from}&to=${period_to}&tab=payroll&paid=1`);
-                                }
-                            );
-                        }
-                    );
-                });
-            };
-
-            // Jika Kas Kecil, gabungkan dengan saldo lama 'Kas'
-            if (account === 'Kas Kecil') {
-                db.get("SELECT COALESCE(SUM(debit - credit), 0) as s FROM journals WHERE account_type = 'Kas'", (e2, r2) => {
-                    currentSaldo += (r2 ? r2.s : 0);
-                    if (numTotalPaid > 0 && currentSaldo < numTotalPaid) {
-                        return res.status(400).send(`Validasi gagal: Saldo ${account} tidak mencukupi (Saldo: Rp ${currentSaldo.toLocaleString('id-ID')}, Dibutuhkan: Rp ${numTotalPaid.toLocaleString('id-ID')}). Silakan transfer kas terlebih dahulu di menu Laporan / Akun. <a href="/komisi">Kembali</a>`);
-                    }
-                    executePayment();
-                });
-            } else {
+            await db.runTransaction(async (tx) => {
+                const currentSaldo = await getAccountSaldo(tx, account);
                 if (numTotalPaid > 0 && currentSaldo < numTotalPaid) {
-                    return res.status(400).send(`Validasi gagal: Saldo ${account} tidak mencukupi (Saldo: Rp ${currentSaldo.toLocaleString('id-ID')}, Dibutuhkan: Rp ${numTotalPaid.toLocaleString('id-ID')}). Silakan transfer kas terlebih dahulu di menu Laporan / Akun. <a href="/komisi">Kembali</a>`);
+                    const errSaldo = new Error(`Validasi gagal: Saldo ${account} tidak mencukupi (Saldo: Rp ${currentSaldo.toLocaleString('id-ID')}, Dibutuhkan: Rp ${numTotalPaid.toLocaleString('id-ID')}). Silakan transfer kas terlebih dahulu di menu Laporan / Akun.`);
+                    errSaldo.statusCode = 400;
+                    throw errSaldo;
                 }
-                executePayment();
+
+                const txDate = getCurrentUtcSqlTimestamp();
+                // 1. Catat ke tabel expenses (kategori 'Gaji')
+                const expRes = await tx.run(
+                    "INSERT INTO expenses (category, amount, description, photo, admin_name, date) VALUES (?, ?, ?, ?, ?, ?)",
+                    ['Gaji', numTotalPaid, desc, null, currentUser, txDate]
+                );
+                const expenseId = expRes ? expRes.lastID : null;
+
+                // 2. Catat ke pembukuan jurnal umum (double-entry bookkeeping) jika nominal > 0
+                if (numTotalPaid > 0) {
+                    await recordDoubleEntryJournal(tx, {
+                        date: txDate,
+                        description: `Beban Gaji & Komisi: ${worker_name.trim()} ← ${account}`,
+                        debitAccount: 'Biaya',
+                        creditAccount: account,
+                        amount: numTotalPaid
+                    });
+                }
+
+                // 3. Simpan ke payroll_records
+                await tx.run(
+                    `INSERT INTO payroll_records (
+                        worker_name, period_from, period_to, days_present, daily_rate, 
+                        total_daily_salary, total_motor, total_commission, bonus, kasbon, 
+                        late_count, late_minutes, late_fine,
+                        total_paid, status, paid_at, paid_by, akun_kas, expense_id, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
+                    [
+                        worker_name.trim(), period_from, period_to, numDays, numRate, 
+                        numDailySalary, numTotalMotor, numCommission, numBonus, numKasbon, 
+                        numLateCount, numLateMinutes, numLateFine,
+                        numTotalPaid, nowStr, currentUser, account, expenseId, notes || ''
+                    ]
+                );
+            });
+
+            try { await cloudSync.uploadDbNow(); } catch (errSync) { console.error('[Payroll] uploadDbNow error:', errSync.message); }
+            res.redirect(`/komisi?from=${period_from}&to=${period_to}&tab=payroll&paid=1`);
+        } catch (errTx) {
+            if (errTx && errTx.statusCode === 400) {
+                return res.status(400).send(`${errTx.message} <a href="/komisi">Kembali</a>`);
             }
-        });
+            console.error('[Payroll transaction error]', errTx);
+            return res.status(500).send('Gagal menyimpan pembayaran gaji: ' + errTx.message + ' <a href="/komisi">Kembali</a>');
+        }
     });
 });
 
@@ -3294,14 +3344,14 @@ app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
                 const workerBonusEnabled = worker ? (Number(worker.bonus_enabled) === 1) : false;
                 const isFullAttendance = workerBonusEnabled && (daysPresent >= targetWorkingDays) && (totalCalendarDays >= 14);
 
-                // Ambil rincian pengerjaan motor (dari sale_commissions)
+                // Ambil rincian pengerjaan motor (dari sale_commissions WITA)
                 const sql = `
                     SELECT sc.sale_id as id, sc.date, COALESCE(s.customer_name, 'Pelanggan') as customer_name, 
                            sc.license_plate, sc.service_name, sc.price, sc.commission
                     FROM sale_commissions sc
                     LEFT JOIN sales s ON sc.sale_id = s.id
-                    WHERE sc.worker_name = ? AND date(sc.date) >= date(?) AND date(sc.date) <= date(?)
-                    ORDER BY sc.date ASC, sc.id ASC
+                    WHERE sc.worker_name = ? AND date(datetime(sc.date, '+8 hours')) >= date(?) AND date(datetime(sc.date, '+8 hours')) <= date(?)
+                    ORDER BY datetime(sc.date) ASC, sc.id ASC
                 `;
                 db.all(sql, [workerName, from, to], (err, rows) => {
                     let totalKomisi = 0;
@@ -3382,18 +3432,18 @@ app.get('/reports', requireOwner, (req, res) => {
     const limitNum = Math.min(100, Math.max(10, parseInt(limit) || 20));
     let where = [];
     let params = [];
-    if (from) { where.push("date(date) >= date(?)"); params.push(from); }
-    if (to) { where.push("date(date) <= date(?)"); params.push(to); }
+    if (from) { where.push("date(datetime(date, '+8 hours')) >= date(?)"); params.push(from); }
+    if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     const whereClause = where.length ? "WHERE " + where.join(" AND ") : "";
 
-    db.all(`SELECT * FROM journals ${whereClause} ORDER BY date ASC`, params, (err, allJournals) => {
+    db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) ASC, id ASC`, params, (err, allJournals) => {
         // Jurnal pagination (filter applied)
         db.get(`SELECT COUNT(*) as total FROM journals ${whereClause}`, params, (e, row) => {
             const total = row ? row.total : 0;
             const totalPages = Math.max(1, Math.ceil(total / limitNum));
             const safePage = Math.min(pageNum, totalPages);
             const offset = (safePage - 1) * limitNum;
-            db.all(`SELECT * FROM journals ${whereClause} ORDER BY date ASC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals) => {
+            db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) ASC, id ASC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals) => {
                 // Aggregate filtered (kas besar + kecil + QRIS + bank)
                 let fKas=0, fKasBesar=0, fKasKecil=0, fPendapatan=0, fBiaya=0;
                 const fAkunSaldo = {};
@@ -3413,7 +3463,7 @@ app.get('/reports', requireOwner, (req, res) => {
                 const fLaba=fPendapatan - fBiaya;
                 // Ledger: running balance per akun (filtered)
                 const ledger={};
-                const sorted=[...allJournals].sort((a,b)=> new Date(a.date)-new Date(b.date));
+                const sorted=[...(allJournals || [])].sort((a,b)=> (parseUtcTimestampMs(a.date) - parseUtcTimestampMs(b.date)) || (a.id - b.id));
                 sorted.forEach(j=>{
                     if(!ledger[j.account_type]) ledger[j.account_type]=[];
                     const prev=ledger[j.account_type].length? ledger[j.account_type][ledger[j.account_type].length-1].balance:0;
@@ -3426,8 +3476,8 @@ app.get('/reports', requireOwner, (req, res) => {
                 });
                 // P&L breakdown per kategori biaya (from expenses filtered)
                 let expWhere=[]; let expParams=[];
-                if(from){ expWhere.push("date(date) >= date(?)"); expParams.push(from); }
-                if(to){ expWhere.push("date(date) <= date(?)"); expParams.push(to); }
+                if(from){ expWhere.push("date(datetime(date, '+8 hours')) >= date(?)"); expParams.push(from); }
+                if(to){ expWhere.push("date(datetime(date, '+8 hours')) <= date(?)"); expParams.push(to); }
                 const expClause=expWhere.length? "WHERE "+expWhere.join(" AND "):"";
                 db.all(`SELECT category, SUM(amount) as total FROM expenses ${expClause} GROUP BY category ORDER BY total DESC`, expParams, (e, biayaPerKategori)=>{
                     // Inventory total for neraca (stock * assume value? use stock count)
@@ -3436,9 +3486,9 @@ app.get('/reports', requireOwner, (req, res) => {
                         // KPI for dashboard-like
                         const today=getWitaTime().toISOString().slice(0,10);
                         const firstDay=getWitaTime().toISOString().slice(0,8) + '01';
-                        db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, SUM(price) as omzet FROM sales WHERE date(date)=date(?)", [today], (e, todayRow)=>{
-                            db.get(`SELECT SUM(price) as omzetBulan FROM sales WHERE date(date) >= date(?)`, [firstDay], (e, bulanRow)=>{
-                                db.all("SELECT date(date) as tgl, COUNT(*) as trx, SUM(price) as omzet FROM sales WHERE date(date) >= date(?, '-6 days') GROUP BY date(date) ORDER BY tgl ASC", [today], (e, tren)=>{
+                        db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, todayRow)=>{
+                            db.get(`SELECT SUM(price) as omzetBulan FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)`, [firstDay], (e, bulanRow)=>{
+                                db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COUNT(*) as trx, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?, '-6 days') GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [today], (e, tren)=>{
                                     db.all("SELECT * FROM accounts ORDER BY type, name ASC", (e, accounts)=>{
                         db.all("SELECT account_type, SUM(debit - credit) as saldo FROM journals GROUP BY account_type", (e, saldoRows)=>{
                             const saldoMap={};
@@ -3488,55 +3538,61 @@ app.post('/kas/setor-modal', requireOwner, (req, res) => {
     const cleanDesc = description ? String(description).trim().slice(0, 120) : '';
     const desc = cleanDesc ? `Setor Modal → ${targetAcc}: ${cleanDesc}` : `Setor Modal → ${targetAcc}`;
 
-    db.get("SELECT name FROM accounts WHERE name = ?", [targetAcc], (errAcc, accRow) => {
+    db.get("SELECT name FROM accounts WHERE name = ?", [targetAcc], async (errAcc, accRow) => {
         if (errAcc || !accRow) {
             return res.status(400).send('Akun tujuan tidak ditemukan. <a href="/akun">Kembali</a>');
         }
-        db.serialize(() => {
-            db.run("INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?,?,?,0,?)", [journalDate, desc, amt, targetAcc], (err1) => {
-                if (err1) return res.status(500).send('Gagal mencatat modal: ' + err1.message + ' <a href="/akun">Kembali</a>');
-                db.run("INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?,?,0,?,'Modal')", [journalDate, desc, amt], async (err2) => {
-                    if (err2) return res.status(500).send('Gagal mencatat kredit modal: ' + err2.message + ' <a href="/akun">Kembali</a>');
-                    try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[SetorModal] uploadDbNow error:', e.message); }
-                    res.redirect('/akun?success=' + encodeURIComponent(`Berhasil menambah Rp ${amt.toLocaleString('id-ID')} ke ${targetAcc}`));
+        try {
+            await db.runTransaction(async (tx) => {
+                await recordDoubleEntryJournal(tx, {
+                    date: journalDate,
+                    description: desc,
+                    debitAccount: targetAcc,
+                    creditAccount: 'Modal',
+                    amount: amt
                 });
             });
-        });
+            try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[SetorModal] uploadDbNow error:', e.message); }
+            res.redirect('/akun?success=' + encodeURIComponent(`Berhasil menambah Rp ${amt.toLocaleString('id-ID')} ke ${targetAcc}`));
+        } catch (errTx) {
+            console.error('[SetorModal transaction error]', errTx);
+            return res.status(500).send('Gagal mencatat modal: ' + errTx.message + ' <a href="/akun">Kembali</a>');
+        }
     });
 });
 
-app.post('/kas/transfer', requireOwner, (req, res) => {
+app.post('/kas/transfer', requireOwner, async (req, res) => {
     const { from_kas, to_kas, amount, description } = req.body;
     const amt = parseRupiah(amount);
     if (!from_kas || !to_kas || from_kas===to_kas) {
         return res.status(400).send('Validasi gagal: Akun asal & tujuan harus berbeda. <a href="/reports">Kembali</a>');
     }
     if (isNaN(amt) || amt < 1000) return res.status(400).send('Validasi gagal: Nominal ≥1000. <a href="/reports">Kembali</a>');
-    // cek saldo cukup
-    db.all("SELECT * FROM journals WHERE account_type=? ", [from_kas], (e, rows)=>{
-        let saldo=0;
-        (rows||[]).forEach(j=> saldo+= j.debit - j.credit);
-        // juga hitung Kas lama sebagai Kecil
-        if(from_kas==='Kas Kecil'){
-            db.all("SELECT * FROM journals WHERE account_type='Kas'", (e2, oldRows)=>{
-                (oldRows||[]).forEach(j=> saldo+= j.debit - j.credit);
-                if(saldo < amt) return res.status(400).send(`Saldo ${from_kas} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}). <a href="/reports">Kembali</a>`);
-                doTransfer();
-            });
-        } else {
-            if(saldo < amt) return res.status(400).send(`Saldo ${from_kas} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}). <a href="/reports">Kembali</a>`);
-            doTransfer();
-        }
-        function doTransfer(){
+    try {
+        await db.runTransaction(async (tx) => {
+            const saldo = await getAccountSaldo(tx, from_kas);
+            if (saldo < amt) {
+                const errSaldo = new Error(`Saldo ${from_kas} tidak cukup (Rp ${saldo.toLocaleString('id-ID')}).`);
+                errSaldo.statusCode = 400;
+                throw errSaldo;
+            }
             const desc = description ? `Transfer ${from_kas}→${to_kas}: ${description}` : `Transfer ${from_kas} → ${to_kas}`;
-            db.run("INSERT INTO journals (description, debit, credit, account_type) VALUES (?,?,?,?)", [desc, amt, 0, to_kas], ()=>{
-                db.run("INSERT INTO journals (description, debit, credit, account_type) VALUES (?,?,?,?)", [desc, 0, amt, from_kas], async ()=>{
-                    try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Transfer] uploadDbNow error:', e.message); }
-                    res.redirect('/reports');
-                });
+            await recordDoubleEntryJournal(tx, {
+                description: desc,
+                debitAccount: to_kas,
+                creditAccount: from_kas,
+                amount: amt
             });
+        });
+        try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Transfer] uploadDbNow error:', e.message); }
+        res.redirect('/reports');
+    } catch (errTx) {
+        if (errTx && errTx.statusCode === 400) {
+            return res.status(400).send(`${errTx.message} <a href="/reports">Kembali</a>`);
         }
-    });
+        console.error('[Transfer transaction error]', errTx);
+        return res.status(500).send('Gagal memproses transfer kas: ' + errTx.message + ' <a href="/reports">Kembali</a>');
+    }
 });
 
 app.get('/kas/kecil', requireAdminOrOwner, (req, res) => {
@@ -3545,27 +3601,27 @@ app.get('/kas/kecil', requireAdminOrOwner, (req, res) => {
     const limitNum = Math.min(100, Math.max(10, parseInt(limit) || 20));
     let where = ["account_type IN ('Kas Kecil','Kas')"];
     let params = [];
-    if (from) { where.push("date(date) >= date(?)"); params.push(from); }
-    if (to) { where.push("date(date) <= date(?)"); params.push(to); }
+    if (from) { where.push("date(datetime(date, '+8 hours')) >= date(?)"); params.push(from); }
+    if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     const whereClause = "WHERE " + where.join(" AND ");
-    db.all(`SELECT * FROM journals ${whereClause} ORDER BY date ASC`, params, (e, all)=>{
+    db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) ASC, id ASC`, params, (e, all)=>{
         db.get(`SELECT COUNT(*) as total FROM journals ${whereClause}`, params, (e, row)=>{
             const total=row?row.total:0;
             const totalPages=Math.max(1, Math.ceil(total/limitNum));
             const safePage=Math.min(pageNum,totalPages);
             const offset=(safePage-1)*limitNum;
-            db.all(`SELECT * FROM journals ${whereClause} ORDER BY date DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals)=>{
+            db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) DESC, id DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals)=>{
                 let saldo=0;
                 (all||[]).forEach(j=> saldo+= j.debit - j.credit);
                 // running balance per row for history
-                const sorted=[...all].sort((a,b)=> new Date(a.date)-new Date(b.date));
+                const sorted=[...(all || [])].sort((a,b)=> (parseUtcTimestampMs(a.date) - parseUtcTimestampMs(b.date)) || (a.id - b.id));
                 let running=0;
                 const map=new Map();
                 sorted.forEach(j=>{
                     running+= j.debit - j.credit;
                     map.set(j.id, running);
                 });
-                const withSaldo=journals.map(j=> ({...j, saldo: map.get(j.id)||0}));
+                const withSaldo=(journals || []).map(j=> ({...j, saldo: map.get(j.id)||0}));
                 res.render('kas-kecil', { journals: withSaldo, total, totalPages, currentPage: safePage, limit: limitNum, query:{from:from||'', to:to||''}, saldo });
             });
         });
@@ -3581,8 +3637,8 @@ app.get('/kas/qris', requireAdminOrOwner, (req, res) => {
     // Kriteria pencarian sales QRIS (akun_kas QRIS atau tipe akun QRIS)
     let whereSales = ["(s.akun_kas = 'QRIS' OR s.akun_kas IN (SELECT name FROM accounts WHERE type = 'QRIS'))"];
     let paramsSales = [];
-    if (from) { whereSales.push("date(s.date) >= date(?)"); paramsSales.push(from); }
-    if (to) { whereSales.push("date(s.date) <= date(?)"); paramsSales.push(to); }
+    if (from) { whereSales.push("date(datetime(s.date, '+8 hours')) >= date(?)"); paramsSales.push(from); }
+    if (to) { whereSales.push("date(datetime(s.date, '+8 hours')) <= date(?)"); paramsSales.push(to); }
     const whereClauseSales = "WHERE " + whereSales.join(" AND ");
 
     // Saldo akumulasi QRIS dari journals (debit - credit)
@@ -3598,16 +3654,16 @@ app.get('/kas/qris', requireAdminOrOwner, (req, res) => {
             const offset = (safePage - 1) * limitNum;
 
             // Ambil daftar transaksi sales QRIS (paginated)
-            db.all(`SELECT s.* FROM sales s ${whereClauseSales} ORDER BY s.date DESC, s.id DESC LIMIT ? OFFSET ?`, [...paramsSales, limitNum, offset], (eList, salesList) => {
+            db.all(`SELECT s.* FROM sales s ${whereClauseSales} ORDER BY datetime(s.date) DESC, s.id DESC LIMIT ? OFFSET ?`, [...paramsSales, limitNum, offset], (eList, salesList) => {
                 
                 // Ambil juga mutasi penarikan / transfer keluar QRIS (jika ada)
                 let whereJournals = ["account_type = 'QRIS' AND credit > 0"];
                 let paramsJournals = [];
-                if (from) { whereJournals.push("date(date) >= date(?)"); paramsJournals.push(from); }
-                if (to) { whereJournals.push("date(date) <= date(?)"); paramsJournals.push(to); }
+                if (from) { whereJournals.push("date(datetime(date, '+8 hours')) >= date(?)"); paramsJournals.push(from); }
+                if (to) { whereJournals.push("date(datetime(date, '+8 hours')) <= date(?)"); paramsJournals.push(to); }
                 const whereClauseJ = "WHERE " + whereJournals.join(" AND ");
 
-                db.all(`SELECT * FROM journals ${whereClauseJ} ORDER BY date DESC LIMIT 10`, paramsJournals, (eTransfers, transferList) => {
+                db.all(`SELECT * FROM journals ${whereClauseJ} ORDER BY datetime(date) DESC, id DESC LIMIT 10`, paramsJournals, (eTransfers, transferList) => {
                     res.render('kas-qris', {
                         sales: salesList || [],
                         transfers: transferList || [],
