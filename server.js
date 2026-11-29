@@ -843,8 +843,8 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
     if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     if (search && String(search).trim()) {
         const s = `%${String(search).trim()}%`;
-        where.push("(customer_name LIKE ? OR license_plate LIKE ? OR service_name LIKE ? OR worker_name LIKE ?)");
-        params.push(s, s, s, s);
+        where.push("(customer_name LIKE ? OR license_plate LIKE ? OR COALESCE(motor_name, '') LIKE ? OR service_name LIKE ? OR worker_name LIKE ?)");
+        params.push(s, s, s, s, s);
     }
     const whereClause = where.length ? "WHERE " + where.join(" AND ") : "";
 
@@ -982,6 +982,18 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             if (typeof motorPlats === 'string') motorPlats = [motorPlats];
             else if (!Array.isArray(motorPlats)) motorPlats = [];
 
+            let motorNames = req.body.motor_names;
+            if (typeof motorNames === 'string') motorNames = [motorNames];
+            else if (!Array.isArray(motorNames)) motorNames = [];
+
+            let finalMotorName = String(req.body.motor_name || '').trim().slice(0, 150);
+            if (motorWorkers.length > 0 && motorNames.length > 0) {
+                const cleanedMotorNames = motorNames.map(m => String(m || '').trim().slice(0, 60)).filter(Boolean);
+                if (cleanedMotorNames.length > 0) {
+                    finalMotorName = cleanedMotorNames.join(' / ').slice(0, 180);
+                }
+            }
+
             let finalWorkerName = worker_name;
             if (motorWorkers.length > 0) {
                 const uniqueWorkers = [...new Set(motorWorkers.map(w => (w || '').trim()).filter(Boolean))];
@@ -999,27 +1011,29 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
 
                 const saleId = await db.runTransaction(async (tx) => {
                     const saleRes = await tx.run(
-                        `INSERT INTO sales (customer_name, license_plate, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, date) 
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                        [customer_name, license_plate, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, txDate]
+                        `INSERT INTO sales (customer_name, license_plate, motor_name, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, date) 
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [customer_name, license_plate, finalMotorName, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, txDate]
                     );
                     const newSaleId = saleRes.lastID;
 
                     // Rekam komisi per motor ke sale_commissions
                     if (motorWorkers.length > 0) {
                         const platTokens = license_plate.split('/').map(p => p.trim());
+                        const motorNameTokens = finalMotorName.split('/').map(m => m.trim());
                         for (let idx = 0; idx < motorWorkers.length; idx++) {
                             const workerNameForSlot = (motorWorkers[idx] || worker_name).trim();
                             const svcNameForSlot = cuciMotorServices[idx] || serviceNames[idx] || serviceNames[0];
                             const platForSlot = (motorPlats[idx] || platTokens[idx] || license_plate).trim();
+                            const motorNameForSlot = String(motorNames[idx] || motorNameTokens[idx] || '').trim().slice(0, 60);
                             const svcObj = serviceMap.get(svcNameForSlot);
                             const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
 
                             await tx.run(
-                                `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                                [newSaleId, idx + 1, platForSlot, svcNameForSlot, workerNameForSlot, commVal, priceVal, txDate]
+                                `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, motor_name, service_name, worker_name, commission, price, date)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                [newSaleId, idx + 1, platForSlot, motorNameForSlot, svcNameForSlot, workerNameForSlot, commVal, priceVal, txDate]
                             );
                         }
 
@@ -1031,17 +1045,17 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                             const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
                             await tx.run(
-                                `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                                 VALUES (?, 0, '(Tambahan)', ?, ?, ?, ?, ?)`,
+                                `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, motor_name, service_name, worker_name, commission, price, date)
+                                 VALUES (?, 0, '(Tambahan)', '', ?, ?, ?, ?, ?)`,
                                 [newSaleId, addonName, fallbackAddonWorker, commVal, priceVal, txDate]
                             );
                         }
                     } else {
                         // Mode 1 Motor Biasa
                         await tx.run(
-                            `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, service_name, worker_name, commission, price, date)
-                             VALUES (?, 1, ?, ?, ?, ?, ?, ?)`,
-                            [newSaleId, license_plate, service_name, worker_name, totalKomisi, salePrice, txDate]
+                            `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, motor_name, service_name, worker_name, commission, price, date)
+                             VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+                            [newSaleId, license_plate, finalMotorName, service_name, worker_name, totalKomisi, salePrice, txDate]
                         );
                     }
 
@@ -1135,6 +1149,7 @@ app.get('/receipt-preview', requireOwner, (req, res) => {
             date: new Date().toISOString(),
             customer_name: 'Budi Santoso',
             license_plate: 'DD 1234 AB',
+            motor_name: 'Honda Vario 160',
             worker_name: 'Agus',
             service_name: serviceNames,
             price: totalPrice,
@@ -3063,13 +3078,14 @@ app.get('/komisi', requireOwner, async (req, res) => {
                             // 6. Ambil rincian transaksi cuci untuk tab detail (dari sale_commissions)
                             const detailSql = `
                                 SELECT sc.id, sc.date, COALESCE(s.customer_name, 'Pelanggan') as customer_name, 
-                                       sc.license_plate, sc.service_name, sc.price, sc.worker_name, 
+                                       sc.license_plate, COALESCE(NULLIF(TRIM(sc.motor_name), ''), s.motor_name, '') as motor_name,
+                                       sc.service_name, sc.price, sc.worker_name, 
                                        COALESCE(s.admin_name, 'Kasir') as admin_name, 
                                        COALESCE(s.akun_kas, 'Kas Kecil') as akun_kas, sc.commission
                                 FROM sale_commissions sc
                                 LEFT JOIN sales s ON sc.sale_id = s.id
                                 ${whereClauseComm}
-                                ORDER BY sc.date DESC, sc.id DESC
+                                ORDER BY datetime(sc.date) DESC, sc.id DESC
                             `;
                             db.all(detailSql, paramsComm, (errDet, trxDetails) => {
                                 res.render('komisi', {
@@ -3347,7 +3363,8 @@ app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
                 // Ambil rincian pengerjaan motor (dari sale_commissions WITA)
                 const sql = `
                     SELECT sc.sale_id as id, sc.date, COALESCE(s.customer_name, 'Pelanggan') as customer_name, 
-                           sc.license_plate, sc.service_name, sc.price, sc.commission
+                           sc.license_plate, COALESCE(NULLIF(TRIM(sc.motor_name), ''), s.motor_name, '') as motor_name,
+                           sc.service_name, sc.price, sc.commission
                     FROM sale_commissions sc
                     LEFT JOIN sales s ON sc.sale_id = s.id
                     WHERE sc.worker_name = ? AND date(datetime(sc.date, '+8 hours')) >= date(?) AND date(datetime(sc.date, '+8 hours')) <= date(?)

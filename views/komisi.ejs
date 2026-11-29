@@ -564,7 +564,11 @@
                                 <span class="badge bg-light text-dark border"><%= t.worker_name %></span>
                             </td>
                             <td>
-                                <strong><%= t.license_plate %></strong><br>
+                                <strong><%= t.license_plate %></strong>
+                                <% if (t.motor_name && String(t.motor_name).trim()) { %>
+                                    <br><small class="text-primary fw-semibold">🏍️ <%= t.motor_name %></small>
+                                <% } %>
+                                <br>
                                 <small class="text-muted"><%= t.customer_name %></small>
                             </td>
                             <td>

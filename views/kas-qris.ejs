@@ -103,6 +103,9 @@
                             </td>
                             <td>
                                 <span class="badge bg-dark font-monospace"><%= s.license_plate %></span>
+                                <% if (s.motor_name && String(s.motor_name).trim()) { %>
+                                    <div class="small text-primary fw-semibold">🏍️ <%= s.motor_name %></div>
+                                <% } %>
                                 <div class="small text-muted"><%= s.customer_name %></div>
                             </td>
                             <td>

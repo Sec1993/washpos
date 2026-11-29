@@ -48,10 +48,18 @@
                         <input type="text" name="phone" class="form-control" maxlength="20" placeholder="081234567890">
                     </div>
 
-                    <!-- Input Plat Nomor (Mode 1 Motor) -->
+                    <!-- Input Plat Nomor & Nama Motor (Mode 1 Motor) -->
                     <div id="platSingleWrap" class="mb-3">
-                        <label class="form-label fw-bold">Plat Nomor <span class="text-danger">*</span></label>
-                        <input type="text" id="platSingleInput" class="form-control text-uppercase" placeholder="Contoh: DD 1234 ABC" maxlength="20" oninput="syncPlats()">
+                        <div class="row g-2">
+                            <div class="col-sm-6">
+                                <label class="form-label fw-bold">Plat Nomor <span class="text-danger">*</span></label>
+                                <input type="text" id="platSingleInput" class="form-control text-uppercase" placeholder="Contoh: DD 1234 ABC" maxlength="20" oninput="syncPlats()">
+                            </div>
+                            <div class="col-sm-6">
+                                <label class="form-label fw-bold">Nama Motor</label>
+                                <input type="text" id="motorNameSingleInput" class="form-control" placeholder="Contoh: Vario 160 / NMAX" maxlength="60" oninput="syncPlats()">
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Container Multi Motor (Mode 2+ Motor / Rombongan) -->
@@ -76,8 +84,9 @@
                         </div>
                     </div>
 
-                    <!-- Input Plat Sebenarnya yang Dikirim ke Server -->
+                    <!-- Input Plat & Nama Motor Sebenarnya yang Dikirim ke Server -->
                     <input type="hidden" name="license_plate" id="licensePlateHidden" required>
+                    <input type="hidden" name="motor_name" id="motorNameHidden" value="">
 
                     <div class="mb-3">
                         <label class="form-label fw-bold d-flex justify-content-between align-items-center">
@@ -261,8 +270,8 @@
                         <input type="date" name="to" value="<%= query.to %>" class="form-control form-control-sm">
                     </div>
                     <div class="col-md-4">
-                        <label class="form-label small mb-1">Cari Plat/Nama/Layanan/Pekerja</label>
-                        <input type="text" name="search" value="<%= query.search %>" class="form-control form-control-sm" placeholder="B 1234 / Budi / Cuci">
+                        <label class="form-label small mb-1">Cari Plat/Motor/Nama/Layanan</label>
+                        <input type="text" name="search" value="<%= query.search %>" class="form-control form-control-sm" placeholder="DD 1234 / Vario / Budi">
                     </div>
                     <div class="col-md-2">
                         <button type="submit" class="btn btn-primary btn-sm w-100">Filter</button>
@@ -283,7 +292,7 @@
                         <thead class="table-light">
                             <tr>
                                 <th>Waktu</th>
-                                <th>Plat & Pelanggan</th>
+                                <th>Plat, Motor &amp; Pelanggan</th>
                                 <th>Layanan</th>
                                 <th>Total (Rp)</th>
                                 <th>Aksi</th>
@@ -296,7 +305,14 @@
                             <% recentSales.forEach(s => { %>
                             <tr>
                                 <td><small><%= typeof formatWitaDate === 'function' ? formatWitaDate(s.date, true) : new Date(s.date).toLocaleString('id-ID') %></small></td>
-                                <td><%= s.license_plate %><br><small class="text-muted"><%= s.customer_name %></small><br><small class="badge bg-light text-dark"><%= s.worker_name %></small></td>
+                                <td>
+                                    <strong><%= s.license_plate %></strong>
+                                    <% if (s.motor_name && String(s.motor_name).trim()) { %>
+                                        <br><small class="text-primary fw-semibold">🏍️ <%= s.motor_name %></small>
+                                    <% } %>
+                                    <br><small class="text-muted"><%= s.customer_name %></small>
+                                    <br><small class="badge bg-light text-dark"><%= s.worker_name %></small>
+                                </td>
                                 <td>
                                     <% (s.service_name||'').split(',').forEach((lay,idx)=>{ %>
                                         <span class="badge bg-success mb-1"><%= lay.trim() %></span><% if(idx < (s.service_name.split(',').length-1)) { %><br><% } %>
@@ -623,7 +639,7 @@ const ALL_WORKERS = <%- JSON.stringify(workers || []) %>;
 
 let currentMotorCount = 1;
 let motorSlotsData = [
-    { plat: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
+    { plat: '', motorName: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
 ];
 
 function setMotorCount(count) {
@@ -683,7 +699,7 @@ function setMotorCount(count) {
         while (motorSlotsData.length < count) {
             const defaultSvc = CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil';
             const firstWorker = motorSlotsData[0] ? motorSlotsData[0].worker : '';
-            motorSlotsData.push({ plat: '', service: defaultSvc, worker: firstWorker });
+            motorSlotsData.push({ plat: '', motorName: '', service: defaultSvc, worker: firstWorker });
         }
         if (motorSlotsData.length > count) {
             motorSlotsData = motorSlotsData.slice(0, count);
@@ -712,7 +728,7 @@ function setMotorCount(count) {
         });
 
         motorSlotsData = [
-            { plat: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
+            { plat: '', motorName: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
         ];
         renderMotorSlots();
 
@@ -743,9 +759,11 @@ function removeMotorSlot(slotIndex) {
 function saveSlotsFromDom() {
     for (let i = 0; i < motorSlotsData.length; i++) {
         const platEl = document.getElementById(`platSlot_${i + 1}`);
+        const motorNameEl = document.getElementById(`motorNameSlot_${i + 1}`);
         const svcEl = document.getElementById(`svcSlot_${i + 1}`);
         const workerEl = document.getElementById(`workerSlot_${i + 1}`);
         if (platEl) motorSlotsData[i].plat = platEl.value.trim();
+        if (motorNameEl) motorSlotsData[i].motorName = motorNameEl.value.trim();
         if (svcEl) motorSlotsData[i].service = svcEl.value;
         if (workerEl) motorSlotsData[i].worker = workerEl.value;
     }
@@ -760,19 +778,20 @@ function renderMotorSlots() {
         return;
     }
 
+    const escAttr = (v) => String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let html = '';
     motorSlotsData.forEach((slot, i) => {
         const idx = i + 1;
         let optionsHtml = '';
         CUCI_SERVICES.forEach(s => {
             const isSel = s.name === slot.service ? 'selected' : '';
-            optionsHtml += `<option value="${s.name}" data-price="${s.price}" data-commission="${s.commission || 0}" ${isSel}>${s.name} — Rp ${Number(s.price).toLocaleString('id-ID')}</option>`;
+            optionsHtml += `<option value="${escAttr(s.name)}" data-price="${s.price}" data-commission="${s.commission || 0}" ${isSel}>${s.name} — Rp ${Number(s.price).toLocaleString('id-ID')}</option>`;
         });
 
         let optionsWorkerHtml = '<option value="">-- Pilih Pencuci --</option>';
         ALL_WORKERS.forEach(w => {
             const isSel = w.name === slot.worker ? 'selected' : '';
-            optionsWorkerHtml += `<option value="${w.name}" ${isSel}>${w.name}</option>`;
+            optionsWorkerHtml += `<option value="${escAttr(w.name)}" ${isSel}>${w.name}</option>`;
         });
 
         html += `
@@ -783,17 +802,21 @@ function renderMotorSlots() {
             </div>
             <div class="card-body p-2 bg-light">
                 <div class="row g-2">
-                    <div class="col-md-4 col-12">
+                    <div class="col-sm-6 col-12">
                         <label class="form-label small mb-1 fw-bold">Plat Motor #${idx} <span class="text-danger">*</span></label>
-                        <input type="text" class="form-control form-control-sm text-uppercase motor-plat-input" id="platSlot_${idx}" name="motor_plats" placeholder="DD 1234 AB" maxlength="15" value="${slot.plat || ''}" oninput="onSlotPlatChange(${idx}, this.value)" required>
+                        <input type="text" class="form-control form-control-sm text-uppercase motor-plat-input" id="platSlot_${idx}" name="motor_plats" placeholder="DD 1234 AB" maxlength="15" value="${escAttr(slot.plat)}" oninput="onSlotPlatChange(${idx}, this.value)" required>
                     </div>
-                    <div class="col-md-4 col-12">
+                    <div class="col-sm-6 col-12">
+                        <label class="form-label small mb-1 fw-bold">Nama Motor #${idx}</label>
+                        <input type="text" class="form-control form-control-sm motor-name-input" id="motorNameSlot_${idx}" name="motor_names" placeholder="Contoh: Vario 160" maxlength="60" value="${escAttr(slot.motorName)}" oninput="onSlotMotorNameChange(${idx}, this.value)">
+                    </div>
+                    <div class="col-sm-6 col-12">
                         <label class="form-label small mb-1 fw-bold">Paket Cuci #${idx} <span class="text-danger">*</span></label>
                         <select class="form-select form-select-sm motor-svc-select" id="svcSlot_${idx}" name="service_names" onchange="onSlotSvcChange(${idx}, this.value)">
                             ${optionsHtml}
                         </select>
                     </div>
-                    <div class="col-md-4 col-12">
+                    <div class="col-sm-6 col-12">
                         <label class="form-label small mb-1 fw-bold">Pencuci #${idx} <span class="text-danger">*</span></label>
                         <select class="form-select form-select-sm motor-worker-select" id="workerSlot_${idx}" name="motor_workers" onchange="onSlotWorkerChange(${idx}, this.value)" required>
                             ${optionsWorkerHtml}
@@ -806,6 +829,13 @@ function renderMotorSlots() {
     });
 
     container.innerHTML = html;
+}
+
+function onSlotMotorNameChange(idx, val) {
+    if (motorSlotsData[idx - 1]) {
+        motorSlotsData[idx - 1].motorName = val.trim();
+    }
+    syncPlats();
 }
 
 function onSlotWorkerChange(idx, val) {
@@ -848,7 +878,9 @@ function onSlotSvcChange(idx, val) {
 
 function syncPlats() {
     const hiddenInput = document.getElementById('licensePlateHidden');
+    const hiddenMotorName = document.getElementById('motorNameHidden');
     const singleInput = document.getElementById('platSingleInput');
+    const singleMotorName = document.getElementById('motorNameSingleInput');
     const previewStr = document.getElementById('platPreviewStr');
 
     if (!hiddenInput) return;
@@ -856,11 +888,14 @@ function syncPlats() {
     if (currentMotorCount > 1) {
         saveSlotsFromDom();
         const plates = motorSlotsData.map(s => s.plat.trim().toUpperCase()).filter(Boolean);
+        const motorNames = motorSlotsData.map(s => (s.motorName || '').trim()).filter(Boolean);
         hiddenInput.value = plates.join(' / ');
+        if (hiddenMotorName) hiddenMotorName.value = motorNames.join(' / ');
         if (previewStr) previewStr.textContent = hiddenInput.value || '-';
     } else {
         const val = (singleInput ? singleInput.value.trim() : '').toUpperCase();
         hiddenInput.value = val;
+        if (hiddenMotorName) hiddenMotorName.value = singleMotorName ? singleMotorName.value.trim() : '';
     }
 }
 

@@ -171,6 +171,7 @@ db.serialize(() => {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         customer_name TEXT,
         license_plate TEXT,
+        motor_name TEXT DEFAULT '',
         service_name TEXT,
         price REAL,
         worker_name TEXT,
@@ -184,6 +185,9 @@ db.serialize(() => {
         promo_name TEXT,
         promo_photo TEXT
     )`, () => {
+        db.run("ALTER TABLE sales ADD COLUMN motor_name TEXT DEFAULT ''", (e) => {
+            if (!e) console.log("Added motor_name column to sales");
+        });
         db.run("ALTER TABLE sales ADD COLUMN phone TEXT", (e) => {
             if (!e) console.log("Added phone column to sales");
         });
@@ -468,12 +472,14 @@ db.serialize(() => {
         sale_id INTEGER NOT NULL,
         motor_index INTEGER DEFAULT 1,
         license_plate TEXT,
+        motor_name TEXT DEFAULT '',
         service_name TEXT,
         worker_name TEXT NOT NULL,
         commission REAL DEFAULT 0,
         price REAL DEFAULT 0,
         date DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
+    db.run(`ALTER TABLE sale_commissions ADD COLUMN motor_name TEXT DEFAULT ''`, (err) => {});
     db.run(`CREATE INDEX IF NOT EXISTS idx_sale_comm_sale ON sale_commissions(sale_id)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_sale_comm_worker ON sale_commissions(worker_name)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_sale_comm_date ON sale_commissions(date)`);

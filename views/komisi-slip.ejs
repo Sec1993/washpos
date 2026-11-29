@@ -151,7 +151,11 @@
             <% rows.slice(0, 30).forEach(r => { %>
                 <tr>
                     <td>
-                        <span class="fw-bold"><%= r.license_plate %></span><br>
+                        <span class="fw-bold"><%= r.license_plate %></span>
+                        <% if (r.motor_name && String(r.motor_name).trim()) { %>
+                            <small class="text-primary">(🏍️ <%= r.motor_name %>)</small>
+                        <% } %>
+                        <br>
                         <small style="font-size:10px;"><%= new Date(r.date).toLocaleDateString('id-ID') %></small>
                     </td>
                     <td><small><%= r.service_name %></small></td>

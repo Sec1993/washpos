@@ -90,11 +90,14 @@
         <hr>
         <div class="receipt-row"><span>Pelanggan:</span> <span><%= sale.customer_name %></span></div>
         <div class="receipt-row"><span>Plat Nomor:</span> <span class="bold" style="white-space: normal !important; word-break: break-word !important; text-align: right !important; max-width: 65%;"><%= sale.license_plate %></span></div>
+        <% if (sale.motor_name && String(sale.motor_name).trim()) { %>
+            <div class="receipt-row"><span>Motor:</span> <span style="white-space: normal !important; word-break: break-word !important; text-align: right !important; max-width: 65%;"><%= sale.motor_name %></span></div>
+        <% } %>
         <div class="receipt-row"><span>Pencuci:</span> <span><%= sale.worker_name %></span></div>
         <% if (typeof workerItems !== 'undefined' && workerItems && workerItems.length > 1) { %>
             <div style="font-size: 10px; color: #333; margin-top: 1px; border-left: 2px solid #0d6efd; padding-left: 6px; margin-bottom: 3px;">
                 <% workerItems.forEach((wi) => { %>
-                    <div><%= wi.motor_index > 0 ? ('#' + wi.motor_index + ' ' + wi.license_plate) : wi.service_name %>: <strong><%= wi.worker_name %></strong></div>
+                    <div><%= wi.motor_index > 0 ? ('#' + wi.motor_index + ' ' + wi.license_plate + (wi.motor_name ? ' (' + wi.motor_name + ')' : '')) : wi.service_name %>: <strong><%= wi.worker_name %></strong></div>
                 <% }) %>
             </div>
         <% } %>
@@ -182,7 +185,8 @@
             let waNum = sale.phone.replace(/^0/, '62').replace(/[^0-9]/g, '');
             let brand = (typeof shopSettings !== 'undefined' && shopSettings.shop_name) ? shopSettings.shop_name : 'Prime Motowash';
             let promoWaStr = (sale.discount && sale.discount > 0) ? `\nDiskon (${sale.promo_name || 'Promo Grab'}): -Rp ${Number(sale.discount).toLocaleString('id-ID')}` : '';
-            let waText = encodeURIComponent(`Halo ${sale.customer_name},\n\nKendaraan plat *${sale.license_plate}* Anda sudah selesai dicuci di *${brand}*.${promoWaStr}\nTotal tagihan: Rp ${sale.price.toLocaleString('id-ID')}.\n\nTerima kasih atas kunjungan Anda!`);
+            let motorInfoWa = (sale.motor_name && String(sale.motor_name).trim()) ? ` (${String(sale.motor_name).trim()})` : '';
+            let waText = encodeURIComponent(`Halo ${sale.customer_name},\n\nKendaraan *${sale.license_plate}*${motorInfoWa} Anda sudah selesai dicuci di *${brand}*.${promoWaStr}\nTotal tagihan: Rp ${sale.price.toLocaleString('id-ID')}.\n\nTerima kasih atas kunjungan Anda!`);
         %>
             <a href="https://wa.me/<%= waNum %>?text=<%= waText %>" target="_blank" class="btn-action btn-wa">
                 💬 Kirim Notif WhatsApp
@@ -320,7 +324,8 @@
             headerTxt += "\x1B\x61\x00"; // Left align
             headerTxt += "Waktu   : " + dateStr + "\n";
             headerTxt += "No. Nota: " + receiptNum + "\n";
-            const platVal = "<%= sale.license_plate %>";
+            const platVal = <%- JSON.stringify(String(sale.license_plate || '')).replace(/</g, '\\u003c') %>;
+            const motorNameVal = <%- JSON.stringify(String(sale.motor_name || '').trim()).replace(/</g, '\\u003c') %>;
             if (platVal.includes('/') || platVal.length > 20) {
                 headerTxt += "Plat:\n";
                 const parts = platVal.split(/\s*[\/,]\s*/);
@@ -330,11 +335,21 @@
             } else {
                 headerTxt += "Plat    : " + platVal + "\n";
             }
+            if (motorNameVal) {
+                if (motorNameVal.includes('/') || motorNameVal.length > 20) {
+                    headerTxt += "Motor:\n";
+                    motorNameVal.split(/\s*\/\s*/).forEach((m, idx) => {
+                        if (m.trim()) headerTxt += " " + (idx + 1) + ". " + m.trim() + "\n";
+                    });
+                } else {
+                    headerTxt += "Motor   : " + motorNameVal + "\n";
+                }
+            }
             headerTxt += "Plgn    : <%= sale.customer_name %>\n";
             <% if (typeof workerItems !== 'undefined' && workerItems && workerItems.length > 1) { %>
                 headerTxt += "Pencuci per Motor:\n";
                 <% workerItems.forEach((wi) => { %>
-                    headerTxt += " - <%= wi.motor_index > 0 ? (wi.license_plate + ': ') : (wi.service_name + ': ') %><%= wi.worker_name %>\n";
+                    headerTxt += " - <%= wi.motor_index > 0 ? (wi.license_plate + (wi.motor_name ? ' (' + wi.motor_name + ')' : '') + ': ') : (wi.service_name + ': ') %><%= wi.worker_name %>\n";
                 <% }) %>
             <% } else { %>
                 headerTxt += "Pencuci : <%= sale.worker_name %>\n";
