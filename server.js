@@ -292,8 +292,9 @@ app.use((req, res, next) => {
 });
 
 // Routes - Auth
-// Health check for Railway (no auth required)
+// Health check for Railway / Render (no auth required)
 app.get('/healthz', (req, res) => {
+    res.set('X-WashPOS-Commit', (process.env.RENDER_GIT_COMMIT || 'local').slice(0, 7));
     res.status(200).send('OK');
 });
 
@@ -397,7 +398,7 @@ function resolveLockedWorkerName(user, workers) {
 
 const WORKER_ATTENDANCE_MATCH_SQL = `(LOWER(TRIM(worker_name)) = LOWER(?) OR ((worker_name IS NULL OR TRIM(worker_name) = '') AND (LOWER(username) = LOWER(?) OR user_id = ?)))`;
 
-app.get('/absen', requireLogin, (req, res) => {
+app.get('/absen', requireLogin, async (req, res) => {
     const today = getWitaTime().toISOString().slice(0,10);
     const uid = req.session.user.id;
     const username = req.session.user.username;
@@ -406,29 +407,50 @@ app.get('/absen', requireLogin, (req, res) => {
     const outletLng = cachedShopSettings.outlet_longitude || '119.429529';
     const outletRadius = parseInt(cachedShopSettings.outlet_radius_meters || '100', 10);
     const outletAddress = cachedShopSettings.outlet_address || 'Jalan Monginsidi Baru, Green City, Rappocini, Makassar';
+    const payrollSettings = await getPayrollSettings();
 
     db.all("SELECT * FROM workers ORDER BY name ASC", (errW, workers) => {
-        const lockedWorkerName = resolveLockedWorkerName(req.session.user, workers);
+        const wList = workers || [];
+        const lockedWorkerName = resolveLockedWorkerName(req.session.user, wList);
+        const workerOffMap = {};
+        wList.forEach(w => { if (w.name) workerOffMap[w.name.toLowerCase().trim()] = normalizeOffDay(w.off_day); });
+        const lockedWorkerOffDay = workerOffMap[lockedWorkerName.toLowerCase().trim()] || '';
+        const todayWeekday = getDateWeekdayName(today);
+
         // Ambil status absen hari ini khusus untuk akun/nama yang login saja (1 akun = 1 nama)
         db.all(
             `SELECT * FROM attendance WHERE date=? AND ${WORKER_ATTENDANCE_MATCH_SQL} ORDER BY time ASC`,
             [today, lockedWorkerName, username, uid],
-            (e, todayRows) => {
+            (e, todayRowsRaw) => {
+                const evalRow = (r) => {
+                    const wKey = String(r.worker_name || r.username || '').toLowerCase().trim();
+                    return { ...r, lateInfo: evaluateLateFineForAttendance(r, payrollSettings, workerOffMap[wKey] || '') };
+                };
+                const todayRows = (todayRowsRaw || []).map(evalRow);
                 const whereRecent = isOwner ? "" : `WHERE ${WORKER_ATTENDANCE_MATCH_SQL}`;
                 const paramsRecent = isOwner ? [] : [lockedWorkerName, username, uid];
-                db.all(`SELECT * FROM attendance ${whereRecent} ORDER BY datetime DESC LIMIT 60`, paramsRecent, (e, recent)=>{
+                db.all(`SELECT * FROM attendance ${whereRecent} ORDER BY datetime DESC LIMIT 60`, paramsRecent, (e, recentRaw) => {
+                    const recent = (recentRaw || []).map(evalRow);
                     res.render('absen', { 
-                        todayRows: todayRows||[], 
-                        recent: recent||[], 
-                        history: recent||[], 
-                        workers: workers||[], 
+                        todayRows, 
+                        recent, 
+                        history: recent, 
+                        workers: wList, 
                         lockedWorkerName,
+                        lockedWorkerOffDay,
+                        todayWeekday,
                         isOwner, 
                         today,
                         outletLat,
                         outletLng,
                         outletRadius,
-                        outletAddress
+                        outletAddress,
+                        lateRules: payrollSettings,
+                        lateNotice: req.query.late ? {
+                            fine: parseInt(req.query.late, 10) || 0,
+                            minutes: parseInt(req.query.late_min || '0', 10) || 0,
+                            time: req.query.time || ''
+                        } : null
                     });
                 });
             }
@@ -442,8 +464,10 @@ app.post('/absen', requireLogin, absenUpload.single('photo'), async (req, res) =
         const t = (type==='keluar' ? 'keluar' : 'masuk');
         if (!req.file) return res.status(400).send('Validasi gagal: Foto selfie wajib diambil dari kamera aplikasi. <a href="/absen">Kembali</a>');
 
-        const workers = await new Promise((resolve) => db.all("SELECT name FROM workers", (e, rows) => resolve(rows || [])));
+        const workers = await new Promise((resolve) => db.all("SELECT name, off_day FROM workers", (e, rows) => resolve(rows || [])));
         const lockedWorkerName = resolveLockedWorkerName(req.session.user, workers);
+        const lockedWorkerObj = workers.find(w => (w.name || '').toLowerCase().trim() === lockedWorkerName.toLowerCase().trim());
+        const lockedWorkerOffDay = lockedWorkerObj ? normalizeOffDay(lockedWorkerObj.off_day) : '';
         if (worker_name && worker_name.trim() && worker_name.trim().toLowerCase() !== lockedWorkerName.toLowerCase()) {
             try { fs.unlinkSync(req.file.path); } catch(e){}
             return res.status(403).send(`Validasi gagal: 1 akun hanya dapat absen untuk 1 nama (${lockedWorkerName}). Untuk mengabsen "${worker_name.trim()}", wajib login menggunakan akunnya masing-masing. <a href="/absen">Kembali</a>`);
@@ -506,7 +530,15 @@ app.post('/absen', requireLogin, absenUpload.single('photo'), async (req, res) =
                             return res.status(500).send('Gagal simpan absen: '+err.message); 
                         }
                         try { await cloudSync.uploadDbNow(); } catch (e) {}
-                        res.redirect('/absen');
+                        if (t === 'masuk') {
+                            const rules = await getPayrollSettings();
+                            const lateEval = evaluateLateFineForAttendance({ type: 'masuk', date, time, late_fine_waived: 0 }, rules, lockedWorkerOffDay);
+                            if (lateEval.fineAmount > 0) {
+                                return res.redirect(`/absen?late=${lateEval.fineAmount}&late_min=${lateEval.lateMinutes}&time=${encodeURIComponent(time)}`);
+                            }
+                            return res.redirect('/absen?success=' + encodeURIComponent(`Absen masuk "${finalWorker}" berhasil jam ${time}.`));
+                        }
+                        res.redirect('/absen?success=' + encodeURIComponent(`Absen keluar "${finalWorker}" berhasil jam ${time}.`));
                     });
             }
         );
@@ -526,10 +558,30 @@ app.post('/absen/hapus', requireOwner, (req, res) => {
     });
 });
 
+// Toggle Bebaskan / Aktifkan Denda Terlambat untuk 1 catatan absen (Khusus Owner)
+app.post('/absen/toggle-fine', requireOwner, (req, res) => {
+    const id = parseInt(req.body.id, 10);
+    const waived = req.body.waived === '1' ? 1 : 0;
+    const note = req.body.note ? String(req.body.note).trim().slice(0, 100) : null;
+    const redirectTo = (req.body.redirect_to && String(req.body.redirect_to).startsWith('/')) ? req.body.redirect_to : '/absen';
+    if (isNaN(id)) return res.redirect(redirectTo);
+
+    db.run(
+        "UPDATE attendance SET late_fine_waived = ?, late_fine_note = COALESCE(?, late_fine_note) WHERE id = ?",
+        [waived, note, id],
+        async (err) => {
+            if (err) return res.status(500).send('Gagal ubah status denda: ' + err.message);
+            try { await cloudSync.uploadDbNow(); } catch (e) {}
+            const sep = redirectTo.includes('?') ? '&' : '?';
+            res.redirect(`${redirectTo}${sep}success=${encodeURIComponent(waived === 1 ? 'Denda keterlambatan dibebaskan oleh Owner.' : 'Denda keterlambatan diaktifkan kembali.')}`);
+        }
+    );
+});
+
 // Input Absen Susulan / Manual (Khusus Owner untuk koreksi tanggal terlewat)
 app.post('/absen/manual', requireOwner, async (req, res) => {
     try {
-        const { worker_name, date, mode, time_in, time_out, note } = req.body;
+        const { worker_name, date, mode, time_in, time_out, note, waive_fine } = req.body;
         if (!worker_name || !worker_name.trim()) {
             return res.status(400).send('Validasi gagal: Karyawan wajib dipilih. <a href="/absen">Kembali</a>');
         }
@@ -543,8 +595,9 @@ app.post('/absen/manual', requireOwner, async (req, res) => {
             if (/^\d{2}:\d{2}$/.test(s)) return s + ':00';
             return fallback;
         };
-        const tIn = normalizeTime(time_in, '08:00:00');
+        const tIn = normalizeTime(time_in, '07:30:00');
         const tOut = normalizeTime(time_out, '18:00:00');
+        const waivedVal = (waive_fine === '1' || waive_fine === 'on' || waive_fine === 'true') ? 1 : 0;
         const typesToInsert = mode === 'masuk_keluar'
             ? [{ type: 'masuk', time: tIn }, { type: 'keluar', time: tOut }]
             : [{ type: (mode === 'keluar' ? 'keluar' : 'masuk'), time: (mode === 'keluar' ? tOut : tIn) }];
@@ -573,8 +626,8 @@ app.post('/absen/manual', requireOwner, async (req, res) => {
             const dtIso = `${cleanDate}T${item.time}.000Z`;
             await new Promise((resolve, reject) => {
                 db.run(
-                    "INSERT INTO attendance (user_id, username, worker_name, date, time, datetime, type, photo, latitude, longitude, address) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    [targetUid, targetUsername, targetWorker, cleanDate, item.time, dtIso, item.type, null, outletLat, outletLng, finalAddr],
+                    "INSERT INTO attendance (user_id, username, worker_name, date, time, datetime, type, photo, latitude, longitude, address, late_fine_waived, late_fine_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [targetUid, targetUsername, targetWorker, cleanDate, item.time, dtIso, item.type, null, outletLat, outletLng, finalAddr, item.type === 'masuk' ? waivedVal : 0, waivedVal ? cleanNote : null],
                     (err) => err ? reject(err) : resolve()
                 );
             });
@@ -623,7 +676,7 @@ app.get('/', requireLogin, async (req, res) => {
                 lowStock, journals, todaySales, bulanSales, todayExp, sCountRow, eCountRow, bulanExp,
                 sTren, eTren, hRows, payRows, workerRows, svcRows
             ] = await Promise.all([
-                new Promise(r => db.all("SELECT * FROM inventory WHERE stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
+                new Promise(r => db.all("SELECT * FROM inventory WHERE COALESCE(min_stock,5) > 0 AND stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT * FROM journals", (e, rows) => r(rows || []))),
                 new Promise(r => db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(date)=date(?)", [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(price),0) as omzet FROM sales WHERE date(date) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
@@ -688,9 +741,16 @@ app.get('/', requireLogin, async (req, res) => {
                 });
             });
             const topServices = Object.values(svcMap).sort((a, b) => b.count - a.count);
+            const usageData = await computeInventoryUsageData();
+            const cutoff14Days = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+            const inventoryWatch = {
+                nearLimit: (usageData.assignments || []).filter(a => a.usageStatus === 'mendekati' || a.usageStatus === 'melewati'),
+                borosCycles: usageData.cycles.filter(c => c.status === 'boros' && c.ended_at >= cutoff14Days).slice(0, 5)
+            };
 
             res.render('dashboard', {
                 lowStock,
+                inventoryWatch,
                 totalSales: sCountRow,
                 totalExpenses: eCountRow,
                 kpiTodaySales: todaySales,
@@ -1168,45 +1228,743 @@ app.post('/expenses', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCo
     });
 });
 
-// Routes - Inventory (dengan history)
-app.get('/inventory', requireAdminOrOwner, (req, res) => {
-    db.all("SELECT * FROM inventory ORDER BY name ASC", (err, inventory) => {
-        db.all("SELECT * FROM stock_history ORDER BY date DESC, id DESC LIMIT 20", (err, history) => {
-            res.render('inventory', { inventory, history });
+// Helpers - Inventory Usage vs Motor Count
+function getCurrentUtcSqlTimestamp() {
+    return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function parseWitaInputToUtcSql(inputStr) {
+    if (!inputStr || !String(inputStr).trim()) return getCurrentUtcSqlTimestamp();
+    const raw = String(inputStr).trim();
+    let d;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+        d = new Date(raw + 'T00:00:00+08:00');
+    } else if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
+        const norm = raw.replace(' ', 'T');
+        d = new Date((norm.length === 16 ? norm + ':00' : norm) + '+08:00');
+    } else {
+        d = new Date(raw);
+    }
+    if (isNaN(d.getTime())) return null;
+    return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function countMotorsBetween(startUtc, endUtc = null, holderName = null) {
+    return new Promise((resolve) => {
+        if (!startUtc) return resolve(0);
+        const isWorkerSpecific = holderName && String(holderName).trim() && String(holderName).trim() !== 'Outlet (Umum)';
+        const conditions = ['date >= ?'];
+        const params = [startUtc];
+        if (endUtc) {
+            conditions.push('date <= ?');
+            params.push(endUtc);
+        }
+        if (isWorkerSpecific) {
+            conditions.push('LOWER(TRIM(worker_name)) = LOWER(TRIM(?))');
+            params.push(String(holderName).trim());
+        }
+        const sql = `SELECT COUNT(CASE WHEN motor_index > 0 THEN 1 END) as motors FROM sale_commissions WHERE ${conditions.join(' AND ')}`;
+        db.get(sql, params, (err, row) => {
+            resolve(row && row.motors ? Number(row.motors) : 0);
         });
     });
+}
+
+function evaluateAssignmentProgress(assign, itemMeta, currentMotors) {
+    const qty = Math.max(0.1, Number(assign.quantity || 1));
+    const unitBenchmark = itemMeta.unitBenchmark || 0;
+    const effectiveTarget = unitBenchmark > 0 ? Math.round(unitBenchmark * qty) : 0;
+    const earlyMinMotors = effectiveTarget > 0 ? Math.ceil(effectiveTarget * 0.8) : 0;
+    const motorsPerUnitNow = Math.round((currentMotors / qty) * 10) / 10;
+
+    let usageStatus = 'kalibrasi';
+    let usagePercent = null;
+    let remainingMotors = null;
+    let isEarlyNow = false;
+
+    if (effectiveTarget > 0) {
+        usagePercent = Math.round((currentMotors / effectiveTarget) * 100);
+        remainingMotors = Math.max(0, effectiveTarget - currentMotors);
+        isEarlyNow = currentMotors < earlyMinMotors;
+        if (usagePercent >= 100) usageStatus = 'melewati';
+        else if (usagePercent >= 80) usageStatus = 'mendekati';
+        else usageStatus = 'normal';
+    }
+
+    return {
+        ...assign,
+        item_name: itemMeta.name,
+        unit: itemMeta.unit,
+        stock: itemMeta.stock,
+        quantity: qty,
+        unitBenchmark,
+        benchmarkSource: itemMeta.benchmarkSource,
+        effectiveTarget,
+        earlyMinMotors,
+        currentMotors,
+        motorsPerUnitNow,
+        usageStatus,
+        usagePercent,
+        remainingMotors,
+        isEarlyNow
+    };
+}
+
+async function computeInventoryUsageData() {
+    const [items, rawAssignments, cycles, workers] = await Promise.all([
+        new Promise((resolve) => db.all("SELECT * FROM inventory ORDER BY category ASC, name ASC", (e, rows) => resolve(rows || []))),
+        new Promise((resolve) => db.all("SELECT * FROM inventory_active_assignments ORDER BY inventory_id ASC, CASE WHEN holder_name = 'Outlet (Umum)' THEN 0 ELSE 1 END, holder_name ASC", (e, rows) => resolve(rows || []))),
+        new Promise((resolve) => db.all("SELECT * FROM inventory_usage_cycles ORDER BY ended_at DESC, id DESC", (e, rows) => resolve(rows || []))),
+        new Promise((resolve) => db.all("SELECT id, name, role, join_date FROM workers ORDER BY CASE WHEN role = 'Pencuci' THEN 1 ELSE 2 END, id ASC", (e, rows) => resolve(rows || [])))
+    ]);
+
+    const cyclesByInv = new Map();
+    const holderCycleStats = new Map(); // key: `${invId}::${holderLower}`
+    cycles.forEach((c) => {
+        if (!cyclesByInv.has(c.inventory_id)) cyclesByInv.set(c.inventory_id, []);
+        cyclesByInv.get(c.inventory_id).push(c);
+
+        const hName = (c.holder_name || 'Outlet (Umum)').trim();
+        const key = `${c.inventory_id}::${hName.toLowerCase()}`;
+        if (!holderCycleStats.has(key)) {
+            holderCycleStats.set(key, { count: 0, totalMotors: 0, totalQty: 0, borosCount: 0 });
+        }
+        const st = holderCycleStats.get(key);
+        st.count += 1;
+        st.totalMotors += Number(c.motors_used || 0);
+        st.totalQty += Number(c.quantity || 1);
+        if (c.status === 'boros') st.borosCount += 1;
+    });
+
+    const itemMetaMap = new Map();
+    items.forEach((item) => {
+        const itemCycles = cyclesByInv.get(item.id) || [];
+        const cycleCount = itemCycles.length;
+        const totalMotorsHist = itemCycles.reduce((s, c) => s + (Number(c.motors_used) || 0), 0);
+        const totalQtyHist = itemCycles.reduce((s, c) => s + (Number(c.quantity) || 1), 0);
+        const avgActualPerUnit = (cycleCount > 0 && totalQtyHist > 0) ? Math.round(totalMotorsHist / totalQtyHist) : 0;
+
+        const targetManual = Math.max(0, parseInt(item.target_motors || 0, 10) || 0);
+        let unitBenchmark = 0;
+        let benchmarkSource = 'belum_ada';
+        if (targetManual > 0) {
+            unitBenchmark = targetManual;
+            benchmarkSource = 'manual';
+        } else if (avgActualPerUnit > 0) {
+            unitBenchmark = avgActualPerUnit;
+            benchmarkSource = 'kalibrasi';
+        }
+
+        itemMetaMap.set(item.id, {
+            ...item,
+            category: item.category || 'Bahan Habis Pakai',
+            target_motors: targetManual,
+            cycleCount,
+            avgActualPerUnit,
+            unitBenchmark,
+            benchmarkSource,
+            lastCycle: itemCycles[0] || null
+        });
+    });
+
+    const enrichedAssignments = await Promise.all(rawAssignments.map(async (a) => {
+        const meta = itemMetaMap.get(a.inventory_id);
+        if (!meta) return null;
+        const currentMotors = await countMotorsBetween(a.started_at, null, a.holder_name);
+        return evaluateAssignmentProgress(a, meta, currentMotors);
+    }));
+    const assignments = enrichedAssignments.filter(Boolean);
+
+    const assignByInv = new Map();
+    assignments.forEach((a) => {
+        if (!assignByInv.has(a.inventory_id)) assignByInv.set(a.inventory_id, []);
+        assignByInv.get(a.inventory_id).push(a);
+    });
+
+    const enrichedItems = items.map((item) => {
+        const meta = itemMetaMap.get(item.id);
+        const itemAssigns = assignByInv.get(item.id) || [];
+        const totalActiveQty = itemAssigns.reduce((s, a) => s + Number(a.quantity || 0), 0);
+        const hasNearOrOver = itemAssigns.some(a => a.usageStatus === 'mendekati' || a.usageStatus === 'melewati');
+        return {
+            ...meta,
+            active_qty: totalActiveQty,
+            assignments: itemAssigns,
+            hasNearOrOver
+        };
+    });
+
+    // Susun tabel Perbandingan Antar Pencuci (Andika vs Asai vs pencuci lainnya)
+    const washerMap = new Map();
+    workers.filter(w => String(w.role || '').toLowerCase() === 'pencuci').forEach(w => {
+        washerMap.set(w.name.toLowerCase(), { name: w.name, join_date: w.join_date });
+    });
+    assignments.forEach(a => {
+        if (a.holder_name && a.holder_name !== 'Outlet (Umum)') {
+            const k = a.holder_name.toLowerCase();
+            if (!washerMap.has(k)) washerMap.set(k, { name: a.holder_name, join_date: null });
+        }
+    });
+    cycles.forEach(c => {
+        if (c.holder_name && c.holder_name !== 'Outlet (Umum)') {
+            const k = c.holder_name.toLowerCase();
+            if (!washerMap.has(k)) washerMap.set(k, { name: c.holder_name, join_date: null });
+        }
+    });
+    const washers = Array.from(washerMap.values());
+
+    // Hitung total motor kumulatif & boros per pencuci untuk ringkasan perbandingan
+    const washerTotals = {};
+    await Promise.all(washers.map(async (w) => {
+        const totalMotors = await countMotorsBetween('1970-01-01 00:00:00', null, w.name);
+        const wAssigns = assignments.filter(a => a.holder_name.toLowerCase() === w.name.toLowerCase());
+        const wCycles = cycles.filter(c => (c.holder_name || '').toLowerCase() === w.name.toLowerCase());
+        washerTotals[w.name] = {
+            totalMotors,
+            activeUnits: wAssigns.reduce((s, a) => s + Number(a.quantity || 0), 0),
+            activeItemsCount: wAssigns.length,
+            finishedCycles: wCycles.length,
+            borosCount: wCycles.filter(c => c.status === 'boros').length
+        };
+    }));
+
+    const comparisonRows = enrichedItems
+        .filter(it => {
+            const hasWasherAssign = it.assignments.some(a => a.holder_name !== 'Outlet (Umum)');
+            const hasWasherCycle = cycles.some(c => c.inventory_id === it.id && c.holder_name && c.holder_name !== 'Outlet (Umum)');
+            return hasWasherAssign || hasWasherCycle || it.category === 'Peralatan';
+        })
+        .map(it => {
+            const byWasher = {};
+            washers.forEach(w => {
+                const wKey = w.name.toLowerCase();
+                const active = it.assignments.find(a => a.holder_name.toLowerCase() === wKey) || null;
+                const st = holderCycleStats.get(`${it.id}::${wKey}`);
+                const hist = st ? {
+                    count: st.count,
+                    avgPerUnit: st.totalQty > 0 ? Math.round(st.totalMotors / st.totalQty) : 0,
+                    borosCount: st.borosCount
+                } : null;
+                byWasher[w.name] = { active, hist };
+            });
+            return { item: it, byWasher };
+        });
+
+    const cutoff30 = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+    const borosAlerts = cycles.filter(c => c.status === 'boros' && c.ended_at >= cutoff30);
+
+    const summary = {
+        totalItems: enrichedItems.length,
+        activeAssignments: assignments.length,
+        calibratingItems: assignments.filter(a => a.usageStatus === 'kalibrasi').length,
+        nearLimitItems: assignments.filter(a => a.usageStatus === 'mendekati' || a.usageStatus === 'melewati').length,
+        borosCount30d: borosAlerts.length
+    };
+
+    return {
+        inventory: enrichedItems,
+        assignments,
+        cycles,
+        borosAlerts,
+        workers,
+        washerComparison: { washers, rows: comparisonRows, totals: washerTotals },
+        summary
+    };
+}
+
+// Routes - Inventory (Stok + Pembagian Alat Per Pencuci + Batas Penggunaan per Motor)
+app.get('/inventory', requireAdminOrOwner, async (req, res) => {
+    try {
+        const isOwner = req.session.user.role === 'owner';
+        const usageData = await computeInventoryUsageData();
+        const historyRaw = await new Promise((resolve) => {
+            db.all("SELECT * FROM stock_history ORDER BY date DESC, id DESC LIMIT 30", (err, rows) => resolve(rows || []));
+        });
+
+        if (isOwner) {
+            return res.render('inventory', {
+                inventory: usageData.inventory,
+                assignments: usageData.assignments,
+                history: historyRaw,
+                cycles: usageData.cycles.slice(0, 30),
+                borosAlerts: usageData.borosAlerts.slice(0, 10),
+                workers: usageData.workers,
+                washerComparison: usageData.washerComparison,
+                summary: usageData.summary
+            });
+        }
+
+        // Untuk Admin: sembunyikan seluruh angka total terpakai / target / siklus motor (hanya Owner)
+        const stripAssign = (a) => a ? ({
+            ...a,
+            unitBenchmark: 0,
+            benchmarkSource: 'hidden',
+            effectiveTarget: 0,
+            earlyMinMotors: 0,
+            currentMotors: null,
+            motorsPerUnitNow: null,
+            usageStatus: 'hidden',
+            usagePercent: null,
+            remainingMotors: null,
+            isEarlyNow: false
+        }) : null;
+
+        const stripItem = (it) => ({
+            ...it,
+            target_motors: 0,
+            cycleCount: 0,
+            avgActualPerUnit: 0,
+            unitBenchmark: 0,
+            benchmarkSource: 'hidden',
+            lastCycle: null,
+            hasNearOrOver: false,
+            assignments: (it.assignments || []).map(stripAssign)
+        });
+
+        const safeWasherTotals = {};
+        Object.keys(usageData.washerComparison.totals || {}).forEach((k) => {
+            const wt = usageData.washerComparison.totals[k];
+            safeWasherTotals[k] = {
+                totalMotors: null,
+                activeUnits: wt.activeUnits,
+                activeItemsCount: wt.activeItemsCount,
+                finishedCycles: 0,
+                borosCount: 0
+            };
+        });
+
+        const safeComparison = {
+            washers: usageData.washerComparison.washers,
+            totals: safeWasherTotals,
+            rows: (usageData.washerComparison.rows || []).map((r) => {
+                const safeByW = {};
+                Object.keys(r.byWasher || {}).forEach((wName) => {
+                    safeByW[wName] = {
+                        active: stripAssign(r.byWasher[wName].active),
+                        hist: null
+                    };
+                });
+                return { item: stripItem(r.item), byWasher: safeByW };
+            })
+        };
+
+        res.render('inventory', {
+            inventory: usageData.inventory.map(stripItem),
+            assignments: usageData.assignments.map(stripAssign),
+            history: historyRaw.map(h => ({ ...h, motors_at_event: null })),
+            cycles: [],
+            borosAlerts: [],
+            workers: usageData.workers,
+            washerComparison: safeComparison,
+            summary: {
+                totalItems: usageData.summary.totalItems,
+                activeAssignments: usageData.summary.activeAssignments,
+                calibratingItems: 0,
+                nearLimitItems: 0,
+                borosCount30d: 0
+            }
+        });
+    } catch (err) {
+        console.error('[GET /inventory error]', err);
+        res.status(500).send('Gagal memuat data inventaris: ' + err.message);
+    }
 });
 
 app.post('/inventory/add', requireAdminOrOwner, (req, res) => {
-    const { name, unit, min_stock } = req.body;
-    if (!isValidName(name,2)) return res.status(400).send('Validasi gagal: Nama barang min 2 karakter. <a href="/inventory">Kembali</a>');
+    const { name, category, unit, initial_stock, min_stock, target_motors, start_now, start_date, holder_name, assign_qty } = req.body;
+    if (!isValidName(name, 2)) return res.status(400).send('Validasi gagal: Nama barang min 2 karakter. <a href="/inventory">Kembali</a>');
     if (!unit) return res.status(400).send('Validasi gagal: Satuan wajib. <a href="/inventory">Kembali</a>');
+
+    const isOwner = req.session.user.role === 'owner';
+    const catVal = ['Bahan Habis Pakai', 'Peralatan'].includes(category) ? category : 'Bahan Habis Pakai';
+    const initParsed = parseFloat(String(initial_stock || '0').replace(',', '.'));
+    const initVal = isNaN(initParsed) || initParsed < 0 ? 0 : initParsed;
     const minS = parseFloat(String(min_stock).replace(',', '.'));
-    const minVal = isNaN(minS) || minS < 0 ? 5 : minS;
-    db.run("INSERT INTO inventory (name, unit, stock, min_stock) VALUES (?, ?, 0, ?)", [name.trim(), unit, minVal], async (err) => {
-        if (err) return res.status(400).send('Validasi gagal: Nama barang sudah ada (unik). <a href="/inventory">Kembali</a>');
+    const minVal = isNaN(minS) || minS < 0 ? 0 : minS;
+    const tgtParsed = parseInt(String(target_motors || '0').trim(), 10);
+    const targetVal = (!isOwner || isNaN(tgtParsed) || tgtParsed < 0) ? 0 : tgtParsed;
+
+    const shouldStartNow = start_now === '1' || start_now === 'on' || start_now === 'true';
+    const startedUtc = shouldStartNow ? parseWitaInputToUtcSql(start_date) : null;
+    if (shouldStartNow && !startedUtc) {
+        return res.status(400).send('Validasi gagal: Format tanggal mulai tidak valid. <a href="/inventory">Kembali</a>');
+    }
+
+    const chosenHolder = String(holder_name || 'Outlet (Umum)').trim() || 'Outlet (Umum)';
+    const perHolderQtyParsed = parseFloat(String(assign_qty || '1').replace(',', '.'));
+    const perHolderQty = isNaN(perHolderQtyParsed) || perHolderQtyParsed < 1 ? 1 : perHolderQtyParsed;
+    const admin = req.session.user.username;
+    const trimmedName = name.trim();
+
+    db.all("SELECT name FROM workers WHERE role = 'Pencuci' ORDER BY id ASC", (wErr, pencuciRows) => {
+        let targetHolders = [];
+        if (shouldStartNow) {
+            if (chosenHolder === 'ALL_PENCUCI') {
+                targetHolders = (pencuciRows || []).map(w => w.name);
+                if (targetHolders.length === 0) targetHolders = ['Outlet (Umum)'];
+            } else {
+                targetHolders = [chosenHolder];
+            }
+        }
+
+        const totalNeededForStart = targetHolders.length * perHolderQty;
+        const deductOnStart = shouldStartNow && initVal >= totalNeededForStart && totalNeededForStart > 0;
+        const finalWarehouseStock = deductOnStart ? (initVal - totalNeededForStart) : initVal;
+        const totalActiveQty = shouldStartNow ? totalNeededForStart : 0;
+
+        db.run(
+            `INSERT INTO inventory (name, unit, stock, min_stock, category, target_motors, active_qty, active_started_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [trimmedName, unit, finalWarehouseStock, minVal, catVal, targetVal, totalActiveQty, startedUtc],
+            function (err) {
+                if (err) return res.status(400).send('Validasi gagal: Nama barang sudah ada (unik). <a href="/inventory">Kembali</a>');
+                const newId = this.lastID;
+                db.serialize(() => {
+                    if (initVal > 0) {
+                        db.run(
+                            "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason) VALUES (?,?,?,?,?,?,?,?)",
+                            [newId, trimmedName, 'in', initVal, 0, initVal, admin, 'Stok Awal']
+                        );
+                    }
+                    if (shouldStartNow) {
+                        let runningStock = initVal;
+                        targetHolders.forEach((hName) => {
+                            db.run(
+                                `INSERT INTO inventory_active_assignments (inventory_id, holder_name, quantity, started_at, assigned_by)
+                                 VALUES (?, ?, ?, ?, ?)`,
+                                [newId, hName, perHolderQty, startedUtc, admin]
+                            );
+                            if (deductOnStart) {
+                                const before = runningStock;
+                                const after = before - perHolderQty;
+                                runningStock = after;
+                                db.run(
+                                    "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason, motors_at_event, holder_name) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                    [newId, trimmedName, 'out', perHolderQty, before, after, admin, `Mulai Dipakai (${hName})`, 0, hName]
+                                );
+                            }
+                        });
+                    }
+                    db.get("SELECT 1", async () => {
+                        try { await cloudSync.uploadDbNow(); } catch (e) {}
+                        res.redirect('/inventory?success=' + encodeURIComponent(`Perlengkapan "${trimmedName}" berhasil ditambahkan.`));
+                    });
+                });
+            }
+        );
+    });
+});
+
+app.post('/inventory/edit', requireAdminOrOwner, (req, res) => {
+    const { id, name, category, unit, min_stock, target_motors } = req.body;
+    if (!id) return res.status(400).send('Validasi gagal: ID barang wajib. <a href="/inventory">Kembali</a>');
+    if (!isValidName(name, 2)) return res.status(400).send('Validasi gagal: Nama barang min 2 karakter. <a href="/inventory">Kembali</a>');
+    if (!unit) return res.status(400).send('Validasi gagal: Satuan wajib. <a href="/inventory">Kembali</a>');
+
+    const catVal = ['Bahan Habis Pakai', 'Peralatan'].includes(category) ? category : 'Bahan Habis Pakai';
+    const minS = parseFloat(String(min_stock).replace(',', '.'));
+    const minVal = isNaN(minS) || minS < 0 ? 0 : minS;
+    const isOwner = req.session.user.role === 'owner';
+
+    db.get("SELECT * FROM inventory WHERE id = ?", [id], (err, row) => {
+        if (err || !row) return res.status(404).send('Barang tidak ditemukan. <a href="/inventory">Kembali</a>');
+
+        let targetVal = row.target_motors || 0;
+        if (isOwner) {
+            if (target_motors !== undefined && String(target_motors).trim() !== '') {
+                const parsedT = parseInt(String(target_motors).trim(), 10);
+                if (isNaN(parsedT) || parsedT < 0) return res.status(400).send('Validasi gagal: Target motor harus ≥ 0. <a href="/inventory">Kembali</a>');
+                targetVal = parsedT;
+            } else {
+                targetVal = 0;
+            }
+        }
+
+        db.run(
+            `UPDATE inventory SET name = ?, category = ?, unit = ?, min_stock = ?, target_motors = ? WHERE id = ?`,
+            [name.trim(), catVal, unit, minVal, targetVal, id],
+            async (updErr) => {
+                if (updErr) return res.status(400).send('Gagal update barang (pastikan nama unik): ' + updErr.message + ' <a href="/inventory">Kembali</a>');
+                try { await cloudSync.uploadDbNow(); } catch (e) {}
+                res.redirect('/inventory?success=' + encodeURIComponent(`Pengaturan "${name.trim()}" diperbarui.`));
+            }
+        );
+    });
+});
+
+app.post('/inventory/start-use', requireAdminOrOwner, (req, res) => {
+    const { id, holder_name, quantity, use_mode, start_date, notes } = req.body;
+    const qty = parseFloat(String(quantity || '1').replace(',', '.'));
+    if (!id || isNaN(qty) || qty < 1) return res.status(400).send('Validasi gagal: Jumlah unit dipakai minimal 1. <a href="/inventory">Kembali</a>');
+
+    const holder = String(holder_name || 'Outlet (Umum)').trim() || 'Outlet (Umum)';
+    const mode = use_mode === 'already_open' ? 'already_open' : 'from_stock';
+    const startUtc = parseWitaInputToUtcSql(start_date);
+    if (!startUtc) return res.status(400).send('Validasi gagal: Tanggal mulai tidak valid. <a href="/inventory">Kembali</a>');
+
+    const admin = req.session.user.username;
+    const cleanNotes = String(notes || '').trim() || null;
+
+    db.get("SELECT * FROM inventory WHERE id = ?", [id], (err, row) => {
+        if (err || !row) return res.status(404).send('Barang tidak ditemukan. <a href="/inventory">Kembali</a>');
+
+        db.get(
+            "SELECT * FROM inventory_active_assignments WHERE inventory_id = ? AND LOWER(TRIM(holder_name)) = LOWER(TRIM(?))",
+            [id, holder],
+            (aErr, existAssign) => {
+                if (existAssign) {
+                    return res.status(400).send(`"${row.name}" sudah berstatus aktif dipegang oleh ${existAssign.holder_name} (${existAssign.quantity} ${row.unit}). Klik "Habis / Ganti Baru" pada ${existAssign.holder_name} jika ingin mengganti, atau pilih pencuci lain. <a href="/inventory">Kembali</a>`);
+                }
+                if (mode === 'from_stock' && Number(row.stock || 0) < qty) {
+                    return res.status(400).send(`Validasi gagal: Stok gudang "${row.name}" tidak cukup (sisa ${row.stock} ${row.unit}). Tambah stok dahulu atau pilih "Unit Sudah Terbuka / Dipegang Sebelumnya". <a href="/inventory">Kembali</a>`);
+                }
+
+                const before = Number(row.stock || 0);
+                const after = mode === 'from_stock' ? before - qty : before;
+
+                db.serialize(() => {
+                    db.run(
+                        `INSERT INTO inventory_active_assignments (inventory_id, holder_name, quantity, started_at, notes, assigned_by)
+                         VALUES (?, ?, ?, ?, ?, ?)`,
+                        [id, holder, qty, startUtc, cleanNotes, admin]
+                    );
+                    db.run(
+                        "UPDATE inventory SET stock = ?, active_qty = COALESCE((SELECT SUM(quantity) FROM inventory_active_assignments WHERE inventory_id = ?), 0) WHERE id = ?",
+                        [after, id, id]
+                    );
+                    if (mode === 'from_stock') {
+                        db.run(
+                            "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason, motors_at_event, holder_name) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            [id, row.name, 'out', qty, before, after, admin, `Mulai Dipakai (${holder})`, 0, holder]
+                        );
+                    }
+                    db.get("SELECT 1", async () => {
+                        try { await cloudSync.uploadDbNow(); } catch (e) {}
+                        res.redirect('/inventory?success=' + encodeURIComponent(`${qty} ${row.unit} "${row.name}" dicatat aktif untuk ${holder}.`));
+                    });
+                });
+            }
+        );
+    });
+});
+
+app.post('/inventory/assign-edit', requireOwner, (req, res) => {
+    const { assignment_id, holder_name, quantity, start_date, notes } = req.body;
+    if (!assignment_id) return res.status(400).send('ID pembagian wajib. <a href="/inventory">Kembali</a>');
+    const qty = parseFloat(String(quantity || '1').replace(',', '.'));
+    if (isNaN(qty) || qty < 1) return res.status(400).send('Validasi gagal: Jumlah minimal 1. <a href="/inventory">Kembali</a>');
+
+    db.get("SELECT * FROM inventory_active_assignments WHERE id = ?", [assignment_id], (err, row) => {
+        if (err || !row) return res.status(404).send('Data pembagian tidak ditemukan. <a href="/inventory">Kembali</a>');
+        const newHolder = String(holder_name || row.holder_name).trim() || row.holder_name;
+        const startedUtc = (start_date && String(start_date).trim())
+            ? parseWitaInputToUtcSql(start_date)
+            : row.started_at;
+        if (!startedUtc) return res.status(400).send('Validasi gagal: Format tanggal tidak valid. <a href="/inventory">Kembali</a>');
+        const cleanNotes = notes !== undefined ? (String(notes).trim() || null) : row.notes;
+
+        db.get(
+            "SELECT id FROM inventory_active_assignments WHERE inventory_id = ? AND LOWER(TRIM(holder_name)) = LOWER(TRIM(?)) AND id != ?",
+            [row.inventory_id, newHolder, assignment_id],
+            (dupErr, dup) => {
+                if (dup) return res.status(400).send(`Validasi gagal: ${newHolder} sudah memiliki slot aktif untuk item ini. <a href="/inventory">Kembali</a>`);
+                db.serialize(() => {
+                    db.run(
+                        "UPDATE inventory_active_assignments SET holder_name = ?, quantity = ?, started_at = ?, notes = ? WHERE id = ?",
+                        [newHolder, qty, startedUtc, cleanNotes, assignment_id]
+                    );
+                    db.run(
+                        "UPDATE inventory SET active_qty = COALESCE((SELECT SUM(quantity) FROM inventory_active_assignments WHERE inventory_id = ?), 0) WHERE id = ?",
+                        [row.inventory_id, row.inventory_id],
+                        async () => {
+                            try { await cloudSync.uploadDbNow(); } catch (e) {}
+                            res.redirect('/inventory?success=' + encodeURIComponent(`Data pegangan ${newHolder} berhasil diperbarui.`));
+                        }
+                    );
+                });
+            }
+        );
+    });
+});
+
+app.post('/inventory/assign-delete', requireOwner, (req, res) => {
+    const { assignment_id, return_to_stock } = req.body;
+    if (!assignment_id) return res.status(400).send('ID pembagian wajib. <a href="/inventory">Kembali</a>');
+    const admin = req.session.user.username;
+
+    db.get(
+        "SELECT a.*, i.name as item_name, i.stock as cur_stock FROM inventory_active_assignments a JOIN inventory i ON i.id = a.inventory_id WHERE a.id = ?",
+        [assignment_id],
+        (err, row) => {
+            if (err || !row) return res.status(404).send('Data pembagian tidak ditemukan. <a href="/inventory">Kembali</a>');
+            const shouldReturn = return_to_stock === '1' || return_to_stock === 'true';
+            db.serialize(() => {
+                db.run("DELETE FROM inventory_active_assignments WHERE id = ?", [assignment_id]);
+                if (shouldReturn) {
+                    const before = Number(row.cur_stock || 0);
+                    const after = before + Number(row.quantity || 0);
+                    db.run("UPDATE inventory SET stock = ? WHERE id = ?", [after, row.inventory_id]);
+                    db.run(
+                        "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason, holder_name) VALUES (?,?,?,?,?,?,?,?,?)",
+                        [row.inventory_id, row.item_name, 'in', row.quantity, before, after, admin, `Batal Pembagian (${row.holder_name})`, row.holder_name]
+                    );
+                }
+                db.run(
+                    "UPDATE inventory SET active_qty = COALESCE((SELECT SUM(quantity) FROM inventory_active_assignments WHERE inventory_id = ?), 0) WHERE id = ?",
+                    [row.inventory_id, row.inventory_id],
+                    async () => {
+                        try { await cloudSync.uploadDbNow(); } catch (e) {}
+                        res.redirect('/inventory?success=' + encodeURIComponent(`Pegangan "${row.item_name}" milik ${row.holder_name} dibatalkan.`));
+                    }
+                );
+            });
+        }
+    );
+});
+
+app.post('/inventory/finish-cycle', requireAdminOrOwner, async (req, res) => {
+    try {
+        const { assignment_id, id, reason, notes, replace_now, replace_qty, end_date } = req.body;
+        if (!assignment_id && !id) return res.status(400).send('Validasi gagal: ID pegangan wajib. <a href="/inventory">Kembali</a>');
+
+        const usageData = await computeInventoryUsageData();
+        let assign = assignment_id
+            ? usageData.assignments.find(a => String(a.id) === String(assignment_id))
+            : usageData.assignments.find(a => String(a.inventory_id) === String(id));
+        if (!assign) {
+            return res.status(404).send('Data unit aktif yang dipilih tidak ditemukan. <a href="/inventory">Kembali</a>');
+        }
+
+        const item = usageData.inventory.find(i => i.id === assign.inventory_id);
+        const endedUtc = parseWitaInputToUtcSql(end_date);
+        if (!endedUtc) return res.status(400).send('Validasi gagal: Format tanggal selesai tidak valid. <a href="/inventory">Kembali</a>');
+        if (endedUtc < assign.started_at) {
+            return res.status(400).send('Validasi gagal: Waktu selesai tidak boleh lebih awal dari waktu mulai dipakai. <a href="/inventory">Kembali</a>');
+        }
+
+        const shouldReplace = replace_now === '1' || replace_now === 'on' || replace_now === 'true';
+        const repQty = shouldReplace ? parseFloat(String(replace_qty || assign.quantity || '1').replace(',', '.')) : 0;
+        if (shouldReplace && (isNaN(repQty) || repQty < 1)) {
+            return res.status(400).send('Validasi gagal: Jumlah unit pengganti minimal 1. <a href="/inventory">Kembali</a>');
+        }
+        if (shouldReplace && Number(item.stock || 0) < repQty) {
+            return res.status(400).send(`Validasi gagal: Stok gudang "${item.name}" tidak cukup untuk ambil unit pengganti (sisa ${item.stock} ${item.unit}). Silakan matikan opsi "Langsung ambil unit pengganti" atau tambah stok terlebih dahulu. <a href="/inventory">Kembali</a>`);
+        }
+
+        const motorsUsed = await countMotorsBetween(assign.started_at, endedUtc, assign.holder_name);
+        const motorsPerUnit = Math.round((motorsUsed / assign.quantity) * 10) / 10;
+        const expected = assign.effectiveTarget;
+
+        let cycleStatus = 'kalibrasi';
+        if (expected > 0) {
+            if (motorsUsed < Math.ceil(expected * 0.8)) cycleStatus = 'boros';
+            else if (motorsUsed < expected) cycleStatus = 'mendekati';
+            else cycleStatus = 'normal';
+        }
+
+        const cleanReason = String(reason || '').trim();
+        const cleanNotes = String(notes || '').trim();
+        const isOwner = req.session.user.role === 'owner';
+
+        if (cycleStatus === 'boros' && !cleanReason) {
+            const errMsg = isOwner
+                ? `⚠️ Peringatan Terlalu Cepat: Pemakaian "${item.name}" (${assign.holder_name}) baru mencapai ${motorsUsed}/${expected} motor. Wajib memilih Alasan penggantian lebih awal. <a href="/inventory">Kembali</a>`
+                : 'Validasi gagal: Wajib memilih alasan penggantian perlengkapan. <a href="/inventory">Kembali</a>';
+            return res.status(400).send(errMsg);
+        }
+        if (cycleStatus === 'boros' && cleanReason === 'Lainnya' && cleanNotes.length < 3) {
+            return res.status(400).send('Validasi gagal: Jika memilih alasan "Lainnya", mohon isi catatan singkat. <a href="/inventory">Kembali</a>');
+        }
+
+        const finalReason = cleanReason || 'Habis / Aus Wajar';
+        const admin = req.session.user.username;
+
+        await new Promise((resolve, reject) => {
+            db.serialize(() => {
+                db.run(
+                    `INSERT INTO inventory_usage_cycles (inventory_id, item_name, holder_name, quantity, started_at, ended_at, motors_used, motors_per_unit, target_expected, status, reason, notes, recorded_by)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [item.id, item.name, assign.holder_name, assign.quantity, assign.started_at, endedUtc, motorsUsed, motorsPerUnit, expected, cycleStatus, finalReason, cleanNotes || null, admin],
+                    (insErr) => {
+                        if (insErr) return reject(insErr);
+                        if (shouldReplace) {
+                            const before = Number(item.stock || 0);
+                            const after = before - repQty;
+                            const histReason = `Ganti Baru [${assign.holder_name}] (${finalReason}${cleanNotes ? ': ' + cleanNotes : ''})`;
+                            db.run(
+                                "UPDATE inventory_active_assignments SET quantity = ?, started_at = ? WHERE id = ?",
+                                [repQty, endedUtc, assign.id]
+                            );
+                            db.run(
+                                "UPDATE inventory SET stock = ?, active_qty = COALESCE((SELECT SUM(quantity) FROM inventory_active_assignments WHERE inventory_id = ?), 0) WHERE id = ?",
+                                [after, item.id, item.id]
+                            );
+                            db.run(
+                                "INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason, motors_at_event, holder_name) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                [item.id, item.name, 'out', repQty, before, after, admin, histReason, motorsUsed, assign.holder_name],
+                                (histErr) => { if (histErr) return reject(histErr); resolve(); }
+                            );
+                        } else {
+                            db.run("DELETE FROM inventory_active_assignments WHERE id = ?", [assign.id]);
+                            db.run(
+                                "UPDATE inventory SET active_qty = COALESCE((SELECT SUM(quantity) FROM inventory_active_assignments WHERE inventory_id = ?), 0) WHERE id = ?",
+                                [item.id, item.id],
+                                (updErr) => { if (updErr) return reject(updErr); resolve(); }
+                            );
+                        }
+                    }
+                );
+            });
+        });
+
         try { await cloudSync.uploadDbNow(); } catch (e) {}
-        res.redirect('/inventory');
+        const msgText = !isOwner
+            ? `Penggantian "${item.name}" (${assign.holder_name}) berhasil dicatat.`
+            : cycleStatus === 'boros'
+                ? `Siklus "${item.name}" (${assign.holder_name}) selesai di ${motorsUsed}/${expected} motor (Indikasi Boros dicatat: ${finalReason}).`
+                : cycleStatus === 'kalibrasi'
+                    ? `Kalibrasi awal "${item.name}" (${assign.holder_name}) selesai: tercatat ${motorsUsed} motor (${motorsPerUnit} motor/unit)!`
+                    : `Siklus "${item.name}" (${assign.holder_name}) selesai di ${motorsUsed}/${expected} motor.`;
+        res.redirect('/inventory?success=' + encodeURIComponent(msgText));
+    } catch (err) {
+        console.error('[POST /inventory/finish-cycle error]', err);
+        res.status(500).send('Gagal menyelesaikan siklus: ' + err.message + ' <a href="/inventory">Kembali</a>');
+    }
+});
+
+app.post('/inventory/cycle/delete', requireOwner, (req, res) => {
+    const { cycle_id } = req.body;
+    if (!cycle_id) return res.status(400).send('ID siklus wajib. <a href="/inventory">Kembali</a>');
+    db.run("DELETE FROM inventory_usage_cycles WHERE id = ?", [cycle_id], async function (err) {
+        if (err) return res.status(500).send('Gagal hapus riwayat siklus: ' + err.message);
+        try { await cloudSync.uploadDbNow(); } catch (e) {}
+        res.redirect('/inventory?success=' + encodeURIComponent('Riwayat siklus pemakaian berhasil dihapus.'));
     });
 });
 
 app.post('/inventory/delete', requireAdminOrOwner, (req, res) => {
     const { id } = req.body;
     if (!id) return res.status(400).send('Validasi gagal: ID barang wajib. <a href="/inventory">Kembali</a>');
-    db.run("DELETE FROM inventory WHERE id = ?", [id], async function(err){
-        if (err) return res.status(500).send('Gagal hapus: '+err.message+' <a href="/inventory">Kembali</a>');
-        if (this.changes===0) return res.status(404).send('Barang tidak ditemukan. <a href="/inventory">Kembali</a>');
-        try { await cloudSync.uploadDbNow(); } catch (e) {}
-        res.redirect('/inventory');
+    db.serialize(() => {
+        db.run("DELETE FROM inventory_active_assignments WHERE inventory_id = ?", [id]);
+        db.run("DELETE FROM inventory_usage_cycles WHERE inventory_id = ?", [id]);
+        db.run("UPDATE stock_history SET inventory_id = NULL WHERE inventory_id = ?", [id]);
+        db.run("DELETE FROM inventory WHERE id = ?", [id], async function(err){
+            if (err) return res.status(500).send('Gagal hapus: '+err.message+' <a href="/inventory">Kembali</a>');
+            if (this.changes===0) return res.status(404).send('Barang tidak ditemukan. <a href="/inventory">Kembali</a>');
+            try { await cloudSync.uploadDbNow(); } catch (e) {}
+            res.redirect('/inventory?success=' + encodeURIComponent('Item perlengkapan dihapus.'));
+        });
     });
 });
 
 app.post('/inventory/update', requireAdminOrOwner, (req, res) => {
-    const { id, type, quantity } = req.body; // type: 'in' or 'out'
+    const { id, type, quantity, reason } = req.body; // type: 'in' or 'out'
     const qty = parseFloat(String(quantity).replace(',', '.'));
     if (!id || isNaN(qty) || qty < 1) return res.status(400).send('Validasi gagal: Jumlah minimal 1 unit. <a href="/inventory">Kembali</a>');
     if (!['in','out'].includes(type)) return res.status(400).send('Validasi gagal: Tipe harus in/out. <a href="/inventory">Kembali</a>');
     const admin = req.session.user.username;
+    const cleanReason = String(reason || '').trim() || (type === 'in' ? 'Restock Gudang' : 'Keluar Gudang');
     db.get("SELECT * FROM inventory WHERE id=?", [id], (e,row)=>{
         if (!row) return res.status(400).send('Barang tidak ditemukan. <a href="/inventory">Kembali</a>');
         const before = row.stock;
@@ -1214,10 +1972,10 @@ app.post('/inventory/update', requireAdminOrOwner, (req, res) => {
         if (type==='out' && before < qty) return res.status(400).send(`Validasi gagal: Stok tidak cukup (sisa ${before}). <a href="/inventory">Kembali</a>`);
         db.run("UPDATE inventory SET stock = ? WHERE id = ?", [after, id], (err)=>{
             if (err) return res.status(500).send('Gagal update: '+err.message);
-            db.run("INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name) VALUES (?,?,?,?,?,?,?)",
-                [id, row.name, type, qty, before, after, admin], async ()=>{
+            db.run("INSERT INTO stock_history (inventory_id, item_name, type, quantity, stock_before, stock_after, admin_name, reason) VALUES (?,?,?,?,?,?,?,?)",
+                [id, row.name, type, qty, before, after, admin, cleanReason], async ()=>{
                     try { await cloudSync.uploadDbNow(); } catch (e) {}
-                    res.redirect('/inventory');
+                    res.redirect('/inventory?success=' + encodeURIComponent(`Stok "${row.name}" diperbarui (${before} → ${after}).`));
                 });
         });
     });
@@ -1255,6 +2013,12 @@ function renderMaster(res, error = null, success = null) {
                         const fullAttendanceBonus = parseInt(settingsMap.full_attendance_bonus || '150000', 10);
                         const fullAttendanceBonusEnabled = settingsMap.full_attendance_bonus_enabled === '1';
                         const adminContentCommission = parseInt(settingsMap.admin_content_commission || '10000', 10);
+                        const lateFineEnabled = settingsMap.late_fine_enabled !== '0';
+                        const lateFineStartDate = settingsMap.late_fine_start_date || '2026-12-01';
+                        const workStartTime = settingsMap.work_start_time || '07:30';
+                        const lateGraceTime = settingsMap.late_grace_time || '07:35';
+                        const lateFineStepMinutes = Math.max(1, parseInt(settingsMap.late_fine_step_minutes || '5', 10) || 5);
+                        const lateFineAmount = Math.max(0, parseInt(settingsMap.late_fine_amount || '2000', 10) || 0);
                         const outletLatitude = settingsMap.outlet_latitude || '-5.149285';
                         const outletLongitude = settingsMap.outlet_longitude || '119.429529';
                         const outletRadiusMeters = parseInt(settingsMap.outlet_radius_meters || '100', 10);
@@ -1291,6 +2055,12 @@ function renderMaster(res, error = null, success = null) {
                             fullAttendanceBonus,
                             fullAttendanceBonusEnabled,
                             adminContentCommission,
+                            lateFineEnabled,
+                            lateFineStartDate,
+                            workStartTime,
+                            lateGraceTime,
+                            lateFineStepMinutes,
+                            lateFineAmount,
                             outletLatitude,
                             outletLongitude,
                             outletRadiusMeters,
@@ -1347,8 +2117,10 @@ app.post('/master/reset-transactions', requireOwner, (req, res) => {
             db.run("DELETE FROM content_commissions");
             db.run("DELETE FROM attendance");
             db.run("DELETE FROM stock_history");
-            db.run("UPDATE inventory SET stock = 0");
-            db.run("DELETE FROM sqlite_sequence WHERE name IN ('sales', 'sale_commissions', 'expenses', 'journals', 'payroll_records', 'content_commissions', 'attendance', 'stock_history')");
+            db.run("DELETE FROM inventory_active_assignments");
+            db.run("DELETE FROM inventory_usage_cycles");
+            db.run("UPDATE inventory SET stock = 0, active_qty = 0, active_started_at = NULL");
+            db.run("DELETE FROM sqlite_sequence WHERE name IN ('sales', 'sale_commissions', 'expenses', 'journals', 'payroll_records', 'content_commissions', 'attendance', 'stock_history', 'inventory_active_assignments', 'inventory_usage_cycles')");
             db.run("VACUUM", async () => {
                 try {
                     await cloudSync.uploadDbNow();
@@ -1421,7 +2193,7 @@ app.post('/master/services/toggle', requireOwner, (req, res) => {
 });
 
 app.post('/master/workers/add', requireOwner, (req, res) => {
-    const { name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled } = req.body;
+    const { name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled, off_day } = req.body;
     if (!isValidName(name, 2)) {
         return renderMaster(res, 'Validasi gagal: Nama karyawan min 2 karakter.');
     }
@@ -1431,8 +2203,9 @@ app.post('/master/workers/add', requireOwner, (req, res) => {
     const bonusEnabledVal = (bonus_enabled === '1' || bonus_enabled === 'on') ? 1 : 0;
     const cleanPhone = phone ? phone.trim() : '';
     const cleanRole = (role === 'Admin' || role === 'admin') ? 'Admin' : 'Pencuci';
+    const cleanOffDay = normalizeOffDay(off_day);
 
-    db.run("INSERT INTO workers (name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled) VALUES (?, ?, ?, ?, ?, ?, ?)", [name.trim(), finalJoinDate, parsedDailySalary, cleanPhone, cleanRole, parsedBonusRajin, bonusEnabledVal], async (err) => {
+    db.run("INSERT INTO workers (name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled, off_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [name.trim(), finalJoinDate, parsedDailySalary, cleanPhone, cleanRole, parsedBonusRajin, bonusEnabledVal, cleanOffDay], async (err) => {
         if (err) {
             return renderMaster(res, 'Validasi gagal: Nama karyawan sudah ada (unik).');
         }
@@ -1442,7 +2215,7 @@ app.post('/master/workers/add', requireOwner, (req, res) => {
 });
 
 app.post('/master/workers/update', requireOwner, (req, res) => {
-    const { id, name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled } = req.body;
+    const { id, name, join_date, daily_salary, phone, role, bonus_rajin, bonus_enabled, off_day } = req.body;
     if (!id || !isValidName(name, 2)) {
         return renderMaster(res, 'Validasi gagal: ID atau nama karyawan tidak valid.');
     }
@@ -1451,13 +2224,28 @@ app.post('/master/workers/update', requireOwner, (req, res) => {
     const bonusEnabledVal = (bonus_enabled === '1' || bonus_enabled === 'on') ? 1 : 0;
     const cleanPhone = phone ? phone.trim() : '';
     const cleanRole = (role === 'Admin' || role === 'admin') ? 'Admin' : 'Pencuci';
+    const cleanOffDay = normalizeOffDay(off_day);
 
-    db.run("UPDATE workers SET name = ?, join_date = ?, daily_salary = ?, phone = ?, role = ?, bonus_rajin = ?, bonus_enabled = ? WHERE id = ?", [name.trim(), join_date, parsedDailySalary, cleanPhone, cleanRole, parsedBonusRajin, bonusEnabledVal, id], async (err) => {
+    db.run("UPDATE workers SET name = ?, join_date = ?, daily_salary = ?, phone = ?, role = ?, bonus_rajin = ?, bonus_enabled = ?, off_day = ? WHERE id = ?", [name.trim(), join_date, parsedDailySalary, cleanPhone, cleanRole, parsedBonusRajin, bonusEnabledVal, cleanOffDay, id], async (err) => {
         if (err) {
             return renderMaster(res, 'Gagal memperbarui data karyawan: ' + err.message);
         }
         try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Master] uploadDbNow error:', e.message); }
         res.redirect('/master');
+    });
+});
+
+app.post('/master/workers/set-off-day', requireOwner, (req, res) => {
+    const workerId = parseInt(req.body.id, 10);
+    const cleanOffDay = normalizeOffDay(req.body.off_day);
+    if (isNaN(workerId)) return res.redirect('/master');
+    db.get("SELECT name FROM workers WHERE id = ?", [workerId], (err, wRow) => {
+        const wName = wRow ? wRow.name : 'Karyawan';
+        db.run("UPDATE workers SET off_day = ? WHERE id = ?", [cleanOffDay, workerId], async () => {
+            try { await cloudSync.uploadDbNow(); } catch (e) {}
+            const msg = `Jadwal Hari Off ${wName} diatur ke: ${cleanOffDay || 'Fleksibel (1x/minggu)'}.`;
+            res.redirect('/master?success=' + encodeURIComponent(msg));
+        });
     });
 });
 
@@ -1619,19 +2407,39 @@ app.post('/master/settings/shop', requireOwner, (req, res) => {
     });
 });
 
-// --- Pengaturan Bonus Masuk Full Default & Tarif Komisi Konten ---
+// --- Pengaturan Bonus Masuk Full Default, Tarif Komisi Konten & Denda Keterlambatan ---
 app.post('/master/settings/payroll', requireOwner, (req, res) => {
     const bonus = parseRupiah(req.body.full_attendance_bonus);
     const bonusVal = isNaN(bonus) || bonus < 0 ? 0 : bonus;
     const contentRateParsed = parseRupiah(req.body.admin_content_commission);
     const contentRateVal = (isNaN(contentRateParsed) || contentRateParsed < 0) ? 10000 : contentRateParsed;
 
+    const lateFineEnabled = (req.body.late_fine_enabled === '1' || req.body.late_fine_enabled === 'on') ? '1' : '0';
+    const rawStart = String(req.body.late_fine_start_date || '2026-12-01').trim();
+    const lateFineStartDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : '2026-12-01';
+    const normHm = (val, fb) => {
+        const s = String(val || '').trim();
+        return /^\d{2}:\d{2}/.test(s) ? s.slice(0, 5) : fb;
+    };
+    const workStartTime = normHm(req.body.work_start_time, '07:30');
+    const lateGraceTime = normHm(req.body.late_grace_time, '07:35');
+    const stepParsed = parseInt(req.body.late_fine_step_minutes, 10);
+    const lateFineStepMinutes = (!isNaN(stepParsed) && stepParsed >= 1 && stepParsed <= 60) ? stepParsed : 5;
+    const fineAmtParsed = parseRupiah(req.body.late_fine_amount);
+    const lateFineAmount = (!isNaN(fineAmtParsed) && fineAmtParsed >= 0) ? fineAmtParsed : 2000;
+
     db.serialize(() => {
         db.run("INSERT INTO settings (key, value) VALUES ('full_attendance_bonus', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [String(bonusVal)]);
-        db.run("INSERT INTO settings (key, value) VALUES ('admin_content_commission', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [String(contentRateVal)], async (err) => {
-            if (err) return renderMaster(res, 'Gagal menyimpan pengaturan bonus & komisi: ' + err.message);
+        db.run("INSERT INTO settings (key, value) VALUES ('admin_content_commission', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [String(contentRateVal)]);
+        db.run("INSERT INTO settings (key, value) VALUES ('late_fine_enabled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [lateFineEnabled]);
+        db.run("INSERT INTO settings (key, value) VALUES ('late_fine_start_date', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [lateFineStartDate]);
+        db.run("INSERT INTO settings (key, value) VALUES ('work_start_time', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [workStartTime]);
+        db.run("INSERT INTO settings (key, value) VALUES ('late_grace_time', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [lateGraceTime]);
+        db.run("INSERT INTO settings (key, value) VALUES ('late_fine_step_minutes', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [String(lateFineStepMinutes)]);
+        db.run("INSERT INTO settings (key, value) VALUES ('late_fine_amount', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [String(lateFineAmount)], async (err) => {
+            if (err) return renderMaster(res, 'Gagal menyimpan pengaturan gaji & denda: ' + err.message);
             try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Master] uploadDbNow error:', e.message); }
-            renderMaster(res, null, 'Pengaturan tarif default Bonus Masuk Full & Komisi Konten berhasil disimpan!');
+            renderMaster(res, null, 'Pengaturan Gaji, Bonus Masuk Full, Komisi Konten & Denda Keterlambatan berhasil disimpan!');
         });
     });
 });
@@ -1795,25 +2603,133 @@ function getDefaultPayrollPeriod(nowWita) {
     return { from, to: todayStr, todayStr };
 }
 
-function computeAttendanceTarget(from, to) {
-    const dFrom = new Date(from);
-    const dTo = new Date(to);
-    const diffTime = Math.max(0, dTo.getTime() - dFrom.getTime());
-    const totalCalendarDays = Math.round(diffTime / (1000 * 60 * 60 * 24)) + 1;
-    const offDays = Math.floor(totalCalendarDays / 7);
+const WEEKDAY_NAMES_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+
+function normalizeOffDay(val) {
+    if (!val) return '';
+    const s = String(val).trim().toLowerCase();
+    const match = WEEKDAY_NAMES_ID.find(d => d.toLowerCase() === s);
+    return match || '';
+}
+
+function getDateWeekdayName(dateStr) {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(String(dateStr).trim())) return '';
+    const parts = String(dateStr).trim().slice(0, 10).split('-').map(n => parseInt(n, 10));
+    if (parts.length !== 3 || parts.some(isNaN)) return '';
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    return WEEKDAY_NAMES_ID[d.getUTCDay()] || '';
+}
+
+function computeAttendanceTarget(from, to, offDay = '') {
+    const parseYmdUtc = (str) => {
+        const p = String(str || '').trim().slice(0, 10).split('-').map(n => parseInt(n, 10));
+        if (p.length !== 3 || p.some(isNaN)) return null;
+        return Date.UTC(p[0], p[1] - 1, p[2]);
+    };
+    const msFrom = parseYmdUtc(from);
+    const msTo = parseYmdUtc(to);
+    if (msFrom === null || msTo === null || msTo < msFrom) {
+        return { totalCalendarDays: 1, offDays: 0, targetWorkingDays: 1 };
+    }
+    const dayMs = 24 * 60 * 60 * 1000;
+    const totalCalendarDays = Math.round((msTo - msFrom) / dayMs) + 1;
+    const normOff = normalizeOffDay(offDay);
+    let offDays = 0;
+    if (normOff) {
+        const targetIdx = WEEKDAY_NAMES_ID.indexOf(normOff);
+        for (let t = msFrom; t <= msTo; t += dayMs) {
+            if (new Date(t).getUTCDay() === targetIdx) offDays += 1;
+        }
+    } else {
+        offDays = Math.floor(totalCalendarDays / 7);
+    }
     const targetWorkingDays = Math.max(1, totalCalendarDays - offDays);
     return { totalCalendarDays, offDays, targetWorkingDays };
 }
 
+function parseTimeToMinutes(timeStr, fallbackMinutes = 455) {
+    if (!timeStr) return fallbackMinutes;
+    const m = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})/);
+    if (!m) return fallbackMinutes;
+    const h = parseInt(m[1], 10);
+    const min = parseInt(m[2], 10);
+    if (isNaN(h) || isNaN(min) || h < 0 || h > 23 || min < 0 || min > 59) return fallbackMinutes;
+    return h * 60 + min;
+}
+
+function evaluateLateFineForAttendance(row, rules, workerOffDay = '') {
+    const res = {
+        applicable: false,
+        beforeStartDate: false,
+        isScheduledOffDay: false,
+        onTime: true,
+        lateMinutes: 0,
+        lateBlocks: 0,
+        fineAmount: 0,
+        rawFineAmount: 0,
+        waived: Number(row && row.late_fine_waived) === 1
+    };
+    if (!row || row.type !== 'masuk') return res;
+    const attDate = String(row.date || '').trim().slice(0, 10);
+    const normOff = normalizeOffDay(workerOffDay);
+    if (normOff && attDate && getDateWeekdayName(attDate) === normOff) {
+        res.isScheduledOffDay = true;
+        return res;
+    }
+    if (!rules || !rules.lateFineEnabled) return res;
+    if (!attDate || attDate < (rules.lateFineStartDate || '2026-12-01')) {
+        res.beforeStartDate = true;
+        return res;
+    }
+    res.applicable = true;
+
+    const checkInMins = parseTimeToMinutes(row.time, 0);
+    const graceMins = parseTimeToMinutes(rules.lateGraceTime, 7 * 60 + 35);
+    const step = Math.max(1, parseInt(rules.lateFineStepMinutes || 5, 10) || 5);
+    const rate = Math.max(0, parseInt(rules.lateFineAmount || 2000, 10) || 0);
+
+    const diffMins = checkInMins - graceMins;
+    if (diffMins <= 0) return res;
+
+    res.onTime = false;
+    res.lateMinutes = diffMins;
+    res.lateBlocks = Math.ceil(diffMins / step);
+    const rawFine = res.lateBlocks * rate;
+    res.rawFineAmount = rawFine;
+    res.fineAmount = res.waived ? 0 : rawFine;
+    return res;
+}
+
 function getPayrollSettings() {
     return new Promise((resolve) => {
-        db.all("SELECT key, value FROM settings WHERE key IN ('full_attendance_bonus', 'full_attendance_bonus_enabled', 'admin_content_commission')", (err, rows) => {
+        const keys = [
+            'full_attendance_bonus', 'full_attendance_bonus_enabled', 'admin_content_commission',
+            'late_fine_enabled', 'late_fine_start_date', 'work_start_time',
+            'late_grace_time', 'late_fine_step_minutes', 'late_fine_amount'
+        ];
+        db.all(`SELECT key, value FROM settings WHERE key IN (${keys.map(() => '?').join(',')})`, keys, (err, rows) => {
             const map = {};
             (rows || []).forEach(r => map[r.key] = r.value);
             const fullBonusNominal = map.full_attendance_bonus !== undefined ? (parseRupiah(map.full_attendance_bonus) || 0) : 150000;
             const fullBonusEnabled = map.full_attendance_bonus_enabled === '1';
             const adminContentCommission = map.admin_content_commission !== undefined ? (parseRupiah(map.admin_content_commission) || 0) : 10000;
-            resolve({ fullBonusNominal, fullBonusEnabled, adminContentCommission });
+            const lateFineEnabled = map.late_fine_enabled !== '0';
+            const lateFineStartDate = map.late_fine_start_date || '2026-12-01';
+            const workStartTime = map.work_start_time || '07:30';
+            const lateGraceTime = map.late_grace_time || '07:35';
+            const lateFineStepMinutes = Math.max(1, parseInt(map.late_fine_step_minutes || '5', 10) || 5);
+            const lateFineAmount = map.late_fine_amount !== undefined ? (parseRupiah(map.late_fine_amount) || 0) : 2000;
+            resolve({
+                fullBonusNominal,
+                fullBonusEnabled,
+                adminContentCommission,
+                lateFineEnabled,
+                lateFineStartDate,
+                workStartTime,
+                lateGraceTime,
+                lateFineStepMinutes,
+                lateFineAmount
+            });
         });
     });
 }
@@ -1841,23 +2757,66 @@ app.get('/komisi', requireOwner, async (req, res) => {
 
     db.all("SELECT * FROM workers ORDER BY CASE WHEN role='Admin' THEN 1 ELSE 2 END, name ASC", (err, workers) => {
         const workerList = workers || [];
+        const workerOffMap = {};
+        workerList.forEach(w => {
+            if (w.name) workerOffMap[w.name.toLowerCase().trim()] = normalizeOffDay(w.off_day);
+        });
 
-        // 1. Hitung Hari Hadir dari Absensi (tipe masuk) per Karyawan
+        // 1. Hitung Hari Hadir & Denda Keterlambatan dari Absensi (tipe masuk) per Karyawan
         const attSql = `
             SELECT 
-                COALESCE(worker_name, username) as worker_identifier,
-                COUNT(DISTINCT date) as days_present
+                id,
+                COALESCE(NULLIF(TRIM(worker_name), ''), username) as worker_identifier,
+                date,
+                time,
+                type,
+                late_fine_waived,
+                late_fine_note
             FROM attendance
             WHERE date(date) >= date(?) AND date(date) <= date(?) AND type = 'masuk'
-            GROUP BY worker_identifier
+            ORDER BY date ASC, time ASC, id ASC
         `;
         db.all(attSql, [from, to], (errAtt, attRows) => {
             const attMap = {};
+            const lateMap = {};
+            const seenWorkerDates = new Set();
+            const allLateRows = [];
+
             (attRows || []).forEach(r => {
-                if (r.worker_identifier) {
-                    attMap[r.worker_identifier.toLowerCase().trim()] = r.days_present;
+                if (!r.worker_identifier) return;
+                const key = r.worker_identifier.toLowerCase().trim();
+                const dayKey = `${key}::${r.date}`;
+                if (seenWorkerDates.has(dayKey)) return;
+                seenWorkerDates.add(dayKey);
+
+                attMap[key] = (attMap[key] || 0) + 1;
+                if (!lateMap[key]) {
+                    lateMap[key] = { late_count: 0, total_late_minutes: 0, total_late_fine: 0, details: [] };
+                }
+
+                const evalLate = evaluateLateFineForAttendance(r, payrollSettings, workerOffMap[key] || '');
+                if (!evalLate.onTime) {
+                    if (!evalLate.waived) {
+                        lateMap[key].late_count += 1;
+                        lateMap[key].total_late_minutes += evalLate.lateMinutes;
+                        lateMap[key].total_late_fine += evalLate.fineAmount;
+                    }
+                    const detailObj = {
+                        id: r.id,
+                        worker_name: r.worker_identifier.trim(),
+                        date: r.date,
+                        time: r.time,
+                        late_minutes: evalLate.lateMinutes,
+                        fine_amount: evalLate.fineAmount,
+                        raw_fine_amount: evalLate.rawFineAmount,
+                        waived: evalLate.waived,
+                        note: r.late_fine_note || ''
+                    };
+                    lateMap[key].details.push(detailObj);
+                    allLateRows.push(detailObj);
                 }
             });
+            allLateRows.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
 
             // 2. Hitung Komisi & Unit Motor dari Sales per Karyawan (Query sale_commissions)
             let whereComm = ["date(sc.date) >= date(?)", "date(sc.date) <= date(?)"];
@@ -1963,33 +2922,41 @@ app.get('/komisi', requireOwner, async (req, res) => {
                             }
                         });
 
-                        // 4. Susun Payroll Summary Gabungan (Kehadiran Absen + Komisi Cuci + Komisi Konten Admin + Bonus Kehadiran)
+                        // 4. Susun Payroll Summary Gabungan (Kehadiran Absen + Komisi Cuci + Komisi Konten Admin + Bonus Kehadiran - Denda Telat)
                         let grandTotalGajiKehadiran = 0;
                         let grandTotalGajiBersih = 0;
                         let grandTotalHariHadir = 0;
                         let grandTotalBonus = 0;
+                        let grandTotalLateFine = 0;
+                        let grandTotalLateCount = 0;
                         const grandTotalKomisi = grandTotalKomisiCuci + grandTotalContentKomisi;
 
                         const payrollSummary = workerList.map(w => {
                             const key = (w.name || '').toLowerCase().trim();
                             const days = attMap[key] || 0;
+                            const lateStats = lateMap[key] || { late_count: 0, total_late_minutes: 0, total_late_fine: 0, details: [] };
                             const dailyRate = w.daily_salary || 0;
                             const totalDailySalary = days * dailyRate;
                             const salesData = salesMap[key] || { total_motor: 0, total_omzet: 0, total_komisi: 0 };
                             const contentData = contentMap[key] || { total_content_count: 0, total_content_komisi: 0 };
                             const totalKomisiWorker = salesData.total_komisi + contentData.total_content_komisi;
 
+                            // Target hari kerja per karyawan (sesuai hari off mingguan masing-masing)
+                            const workerOffDay = normalizeOffDay(w.off_day);
+                            const wTarget = computeAttendanceTarget(from, to, workerOffDay);
                             // Bonus Masuk Full diatur per akun karyawan (w.bonus_enabled === 1)
                             const workerBonusEnabled = Number(w.bonus_enabled) === 1;
-                            const isFull = workerBonusEnabled && (days >= targetWorkingDays) && (totalCalendarDays >= 14);
+                            const isFull = workerBonusEnabled && (days >= wTarget.targetWorkingDays) && (wTarget.totalCalendarDays >= 14);
                             const workerBonus = (w.bonus_rajin !== undefined && w.bonus_rajin !== null && !isNaN(w.bonus_rajin)) ? w.bonus_rajin : fullBonusNominal;
                             const autoBonus = isFull ? workerBonus : 0;
-                            const totalGaji = totalDailySalary + totalKomisiWorker + autoBonus;
+                            const totalGaji = Math.max(0, totalDailySalary + totalKomisiWorker + autoBonus - lateStats.total_late_fine);
                             const paidInfo = payMap[key] || null;
 
                             grandTotalHariHadir += days;
                             grandTotalGajiKehadiran += totalDailySalary;
                             grandTotalBonus += autoBonus;
+                            grandTotalLateFine += lateStats.total_late_fine;
+                            grandTotalLateCount += lateStats.late_count;
                             grandTotalGajiBersih += totalGaji;
 
                             return {
@@ -1998,7 +2965,14 @@ app.get('/komisi', requireOwner, async (req, res) => {
                                 role: w.role || 'Pencuci',
                                 phone: w.phone || '',
                                 join_date: w.join_date || '-',
+                                off_day: workerOffDay,
+                                off_days_count: wTarget.offDays,
+                                target_working_days: wTarget.targetWorkingDays,
                                 days_present: days,
+                                late_count: lateStats.late_count,
+                                total_late_minutes: lateStats.total_late_minutes,
+                                total_late_fine: lateStats.total_late_fine,
+                                late_details: lateStats.details,
                                 daily_rate: dailyRate,
                                 bonus_rajin: workerBonus,
                                 bonus_enabled: workerBonusEnabled,
@@ -2055,7 +3029,11 @@ app.get('/komisi', requireOwner, async (req, res) => {
                                     grandTotalHariHadir,
                                     grandTotalGajiKehadiran,
                                     grandTotalBonus,
+                                    grandTotalLateFine,
+                                    grandTotalLateCount,
                                     grandTotalGajiBersih,
+                                    allLateRows,
+                                    lateRules: payrollSettings,
                                     targetWorkingDays,
                                     totalCalendarDays,
                                     offDays,
@@ -2147,6 +3125,9 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
         total_commission, 
         bonus, 
         kasbon, 
+        late_count,
+        late_minutes,
+        late_fine,
         total_paid, 
         akun_kas, 
         notes 
@@ -2158,6 +3139,9 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
 
     const numBonus = parseRupiah(bonus || 0);
     const numKasbon = parseRupiah(kasbon || 0);
+    const numLateCount = parseInt(late_count || '0', 10) || 0;
+    const numLateMinutes = parseInt(late_minutes || '0', 10) || 0;
+    const numLateFine = parseRupiah(late_fine || 0);
     const numTotalPaid = parseRupiah(total_paid || 0);
     const numDailySalary = parseRupiah(total_daily_salary || 0);
     const numCommission = parseRupiah(total_commission || 0);
@@ -2183,7 +3167,8 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
                 const komisiUnitLabel = numTotalContent > 0
                     ? (numTotalMotor > 0 ? `${numTotalMotor} motor, ${numTotalContent} konten` : `${numTotalContent} konten`)
                     : `${numTotalMotor} motor`;
-                const desc = `Gaji & Komisi: ${worker_name.trim()} (${numDays} hari hadir, ${komisiUnitLabel}) - Periode ${period_from} s/d ${period_to}`;
+                const lateNotePart = numLateFine > 0 ? `, Denda telat: -Rp ${numLateFine.toLocaleString('id-ID')}` : '';
+                const desc = `Gaji & Komisi: ${worker_name.trim()} (${numDays} hari hadir, ${komisiUnitLabel}${lateNotePart}) - Periode ${period_from} s/d ${period_to}`;
 
                 db.serialize(() => {
                     // 1. Catat ke tabel expenses (kategori 'Gaji')
@@ -2208,11 +3193,13 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
                             db.run(`INSERT INTO payroll_records (
                                 worker_name, period_from, period_to, days_present, daily_rate, 
                                 total_daily_salary, total_motor, total_commission, bonus, kasbon, 
+                                late_count, late_minutes, late_fine,
                                 total_paid, status, paid_at, paid_by, akun_kas, expense_id, notes
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
                                 [
                                     worker_name.trim(), period_from, period_to, numDays, numRate, 
                                     numDailySalary, numTotalMotor, numCommission, numBonus, numKasbon, 
+                                    numLateCount, numLateMinutes, numLateFine,
                                     numTotalPaid, nowStr, currentUser, account, expenseId, notes || ''
                                 ],
                                 (errPay) => {
@@ -2251,7 +3238,7 @@ app.post('/payroll/pay', requireOwner, (req, res) => {
 // Route - Print Slip Gaji & Komisi Karyawan (Khusus Owner)
 app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
     const workerName = req.params.workerName;
-    let { from, to, bonus, kasbon } = req.query;
+    let { from, to, bonus, kasbon, late_fine } = req.query;
     const nowWita = getWitaTime();
     const defPeriod = getDefaultPayrollPeriod(nowWita);
     if (!from) from = defPeriod.from;
@@ -2259,20 +3246,50 @@ app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
 
     const payrollSettings = await getPayrollSettings();
 
-    db.get("SELECT * FROM workers WHERE name = ?", [workerName], (errW, worker) => {
+    db.get("SELECT * FROM workers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", [workerName], (errW, worker) => {
         const dailyRate = worker ? (worker.daily_salary || 0) : 0;
         const workerPhone = worker ? (worker.phone || '') : '';
+        const workerOffDay = worker ? normalizeOffDay(worker.off_day) : '';
 
-        // Hitung hari hadir dari absensi masuk
-        db.get(`SELECT COUNT(DISTINCT date) as days_present FROM attendance 
-                WHERE (worker_name = ? OR (worker_name IS NULL AND username = ?)) 
-                AND date(date) >= date(?) AND date(date) <= date(?) AND type = 'masuk'`,
-            [workerName, workerName, from, to],
-            (errAtt, attRow) => {
-                const daysPresent = attRow ? attRow.days_present : 0;
+        // Hitung hari hadir & rincian keterlambatan dari absensi masuk
+        db.all(`SELECT id, date, time, type, late_fine_waived, late_fine_note FROM attendance 
+                WHERE LOWER(TRIM(COALESCE(NULLIF(TRIM(worker_name), ''), username))) = LOWER(TRIM(?))
+                AND date(date) >= date(?) AND date(date) <= date(?) AND type = 'masuk'
+                ORDER BY date ASC, time ASC, id ASC`,
+            [workerName, from, to],
+            (errAtt, attRows) => {
+                const seenDays = new Set();
+                let lateCount = 0;
+                let totalLateMinutes = 0;
+                let calcLateFine = 0;
+                const lateRows = [];
+
+                (attRows || []).forEach(r => {
+                    if (seenDays.has(r.date)) return;
+                    seenDays.add(r.date);
+                    const evalLate = evaluateLateFineForAttendance(r, payrollSettings, workerOffDay);
+                    if (!evalLate.onTime) {
+                        if (!evalLate.waived) {
+                            lateCount += 1;
+                            totalLateMinutes += evalLate.lateMinutes;
+                            calcLateFine += evalLate.fineAmount;
+                        }
+                        lateRows.push({
+                            date: r.date,
+                            time: r.time,
+                            late_minutes: evalLate.lateMinutes,
+                            fine_amount: evalLate.fineAmount,
+                            raw_fine_amount: evalLate.rawFineAmount,
+                            waived: evalLate.waived,
+                            note: r.late_fine_note || ''
+                        });
+                    }
+                });
+
+                const daysPresent = seenDays.size;
                 const totalDailySalary = daysPresent * dailyRate;
 
-                const { totalCalendarDays, offDays, targetWorkingDays } = computeAttendanceTarget(from, to);
+                const { totalCalendarDays, offDays, targetWorkingDays } = computeAttendanceTarget(from, to, workerOffDay);
                 const { fullBonusNominal } = payrollSettings;
                 const workerBonusEnabled = worker ? (Number(worker.bonus_enabled) === 1) : false;
                 const isFullAttendance = workerBonusEnabled && (daysPresent >= targetWorkingDays) && (totalCalendarDays >= 14);
@@ -2312,16 +3329,25 @@ app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
                                 ? parseRupiah(bonus || 0) 
                                 : defaultBonus;
                             const numKasbon = parseRupiah(kasbon || 0);
-                            const grandTotalGaji = totalDailySalary + totalKomisi + totalContentKomisi + numBonus - numKasbon;
+                            const numLateFine = (late_fine !== undefined && late_fine !== null && String(late_fine).trim() !== '')
+                                ? (parseRupiah(late_fine || 0) || 0)
+                                : calcLateFine;
+                            const grandTotalGaji = Math.max(0, totalDailySalary + totalKomisi + totalContentKomisi + numBonus - numKasbon - numLateFine);
 
                             res.render('komisi-slip', {
                                 layout: false,
                                 workerName,
                                 workerRole: worker ? (worker.role || 'Pencuci') : 'Pencuci',
                                 workerPhone,
+                                workerOffDay,
                                 from,
                                 to,
                                 daysPresent,
+                                lateCount,
+                                totalLateMinutes,
+                                lateFine: numLateFine,
+                                lateRows,
+                                lateRules: payrollSettings,
                                 targetWorkingDays,
                                 totalCalendarDays,
                                 offDays,

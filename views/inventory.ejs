@@ -1,181 +1,1259 @@
-<h2 class="mb-4">Manajemen Stok Bahan Baku</h2>
+<%
+    const isOwnerUser = (typeof user !== 'undefined' && user && user.role === 'owner');
+    const existingNamesLower = new Set((inventory || []).map(i => String(i.name || '').trim().toLowerCase()));
+    const quickPresets = [
+        { name: 'Kain Microfiber', category: 'Peralatan', unit: 'pcs', min: 2 },
+        { name: 'Sikat Ban / Velg', category: 'Peralatan', unit: 'pcs', min: 1 },
+        { name: 'Sikat Velg Panjang', category: 'Peralatan', unit: 'pcs', min: 1 },
+        { name: 'Kanebo', category: 'Peralatan', unit: 'pcs', min: 1 },
+        { name: 'Kuas Detailing', category: 'Peralatan', unit: 'pcs', min: 2 },
+        { name: 'Spons Cuci', category: 'Peralatan', unit: 'pcs', min: 2 },
+        { name: 'Semir Ban', category: 'Bahan Habis Pakai', unit: 'botol', min: 2 },
+        { name: 'Shampo 5 Liter', category: 'Bahan Habis Pakai', unit: 'pcs', min: 2 }
+    ].filter(p => !existingNamesLower.has(p.name.toLowerCase()));
 
-<div class="row">
-    <div class="col-md-4">
-        <div class="card shadow-sm mb-4">
-            <div class="card-header bg-info text-white">Tambah Item Baru</div>
-            <div class="card-body">
-                <form action="/inventory/add" method="POST" onsubmit="return validateStokAdd(this)">
-                    <div class="mb-3">
-                        <label class="form-label">Nama Barang</label>
-                        <input type="text" name="name" class="form-control" required minlength="2" maxlength="50" placeholder="Sabun Cuci, Semir Ban...">
-                    </div>
-                    <div class="row">
-                        <div class="col-6">
-                            <label class="form-label">Satuan</label>
-                            <select name="unit" class="form-select" required>
-                                <option value="pcs">pcs</option>
-                                <option value="liter">liter</option>
-                                <option value="botol">botol</option>
-                                <option value="kg">kg</option>
-                                <option value="pack">pack</option>
-                            </select>
-                        </div>
-                        <div class="col-6">
-                            <label class="form-label">Min Stok <small class="text-muted">(alert)</small></label>
-                            <input type="number" name="min_stock" class="form-control" min="0" step="1" value="5" placeholder="5">
-                        </div>
-                    </div>
-                    <button type="submit" class="btn btn-info w-100 text-white mt-3">Tambah Barang</button>
-                </form>
-            </div>
-        </div>
+    const pencuciWorkers = (workers || []).filter(w => String(w.role || '').toLowerCase() === 'pencuci');
+    const otherWorkers = (workers || []).filter(w => String(w.role || '').toLowerCase() !== 'pencuci');
+%>
 
-        <div class="card shadow-sm">
-            <div class="card-header bg-secondary text-white">Update Stok</div>
-            <div class="card-body">
-                <form action="/inventory/update" method="POST" onsubmit="return validateStokUpdate(this)">
-                    <div class="mb-2">
-                        <label class="form-label">Pilih Barang</label>
-                        <select name="id" class="form-select" required>
-                            <option value="">-- Pilih --</option>
-                            <% inventory.forEach(item => { %>
-                                <option value="<%= item.id %>"><%= item.name %> (stok: <%= item.stock %> <%= item.unit %> min:<%= item.min_stock %>)</option>
-                            <% }) %>
-                        </select>
-                    </div>
-                    <div class="row">
-                        <div class="col-6">
-                            <label class="form-label">Tipe</label>
-                            <select name="type" class="form-select" required>
-                                <option value="in">Masuk (In)</option>
-                                <option value="out">Keluar (Out)</option>
-                            </select>
-                        </div>
-                        <div class="col-6">
-                            <label class="form-label">Jumlah</label>
-                            <input type="number" name="quantity" class="form-control" required min="1" step="1" placeholder="1">
-                            <small class="text-muted">Minimal 1 unit</small>
-                        </div>
-                    </div>
-                    <button type="submit" class="btn btn-primary w-100 mt-3">Update Stok</button>
-                </form>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h2 class="mb-0"><%= isOwnerUser ? 'Manajemen Stok, Pegangan Pencuci & Batas Pemakaian' : 'Manajemen Stok & Pegangan Perlengkapan Pencuci' %></h2>
+        <small class="text-muted">
+            <% if (isOwnerUser) { %>
+                Pantau stok gudang, pembagian alat tiap pencuci (Andika vs Asai), dan umur pemakaian berbanding jumlah motor
+            <% } else { %>
+                Kelola stok gudang, pembagian alat tiap pencuci, serta penggantian perlengkapan rusak/habis
+            <% } %>
+        </small>
+    </div>
+    <div class="d-flex gap-2 flex-wrap">
+        <button type="button" class="btn btn-success fw-bold" onclick="openQuickAssignModal()">
+            👥 Bagikan Alat ke Pencuci
+        </button>
+        <button type="button" class="btn btn-info text-white fw-bold" onclick="document.getElementById('cardTambahPerlengkapan').scrollIntoView({behavior:'smooth'}); document.getElementById('inputAddName').focus();">
+            + Tambah Perlengkapan Baru
+        </button>
+    </div>
+</div>
+
+<!-- RINGKASAN KPI -->
+<div class="row g-2 mb-3">
+    <div class="<%= isOwnerUser ? 'col-6 col-md-3' : 'col-6' %>">
+        <div class="card shadow-sm border-0 bg-white h-100">
+            <div class="card-body py-2 px-3">
+                <small class="text-muted d-block">Jenis Perlengkapan</small>
+                <h4 class="mb-0 fw-bold text-primary"><%= summary.totalItems %> Item</h4>
             </div>
         </div>
     </div>
-
-    <div class="col-md-8">
-        <div class="card shadow-sm">
-            <div class="card-header bg-dark text-white d-flex justify-content-between align-items-center">
-                <span>Daftar Stok Real-time (min_stock)</span>
-                <small class="badge bg-light text-dark"><%= inventory.length %> item</small>
+    <div class="<%= isOwnerUser ? 'col-6 col-md-3' : 'col-6' %>">
+        <div class="card shadow-sm border-0 bg-white h-100">
+            <div class="card-body py-2 px-3">
+                <small class="text-muted d-block">Unit / Pegangan Aktif</small>
+                <h4 class="mb-0 fw-bold text-success"><%= summary.activeAssignments %> Slot</h4>
             </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="table table-hover mb-0 align-middle">
-                        <thead class="table-light">
-                            <tr>
-                                <th>#</th>
-                                <th>Nama Barang</th>
-                                <th>Satuan</th>
-                                <th>Sisa Stok</th>
-                                <th>Min</th>
-                                <th>Status</th>
-                                <th class="text-end">Aksi</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <% if (inventory.length === 0) { %>
-                                <tr><td colspan="7" class="text-center text-muted py-4">Belum ada item. Tambahkan di samping.</td></tr>
+        </div>
+    </div>
+    <% if (isOwnerUser) { %>
+    <div class="col-6 col-md-3">
+        <div class="card shadow-sm border-0 bg-white h-100">
+            <div class="card-body py-2 px-3">
+                <small class="text-muted d-block">Mode Kalibrasi Awal</small>
+                <h4 class="mb-0 fw-bold text-info"><%= summary.calibratingItems %> Slot</h4>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card shadow-sm border-0 bg-white h-100">
+            <div class="card-body py-2 px-3">
+                <small class="text-muted d-block">Perhatian (30 hr)</small>
+                <h4 class="mb-0 fw-bold <%= (summary.borosCount30d + summary.nearLimitItems) > 0 ? 'text-danger' : 'text-dark' %>">
+                    <%= summary.borosCount30d %> Boros / <%= summary.nearLimitItems %> Mendekati
+                </h4>
+            </div>
+        </div>
+    </div>
+    <% } %>
+</div>
+
+<!-- PERINGATAN BOROS 30 HARI TERAKHIR (KHUSUS OWNER) -->
+<% if (isOwnerUser && borosAlerts && borosAlerts.length > 0) { %>
+<div class="alert alert-danger shadow-sm mb-3">
+    <div class="fw-bold mb-1">🔴 Peringatan Indikasi Boros / Terlalu Cepat Habis (30 Hari Terakhir)</div>
+    <ul class="mb-0 small">
+        <% borosAlerts.forEach(b => { %>
+            <li>
+                <strong><%= b.item_name %></strong> <span class="badge bg-secondary"><%= b.holder_name || 'Outlet (Umum)' %></span>
+                diganti di <strong><%= b.motors_used %> / <%= b.target_expected %> motor</strong>
+                (selisih <strong><%= b.motors_used - b.target_expected %> motor</strong>) —
+                Alasan: <strong><%= b.reason %></strong><%= b.notes ? (' (' + b.notes + ')') : '' %>
+                <small class="text-muted">• <%= formatWitaDate(b.ended_at) %> oleh <%= b.recorded_by %></small>
+            </li>
+        <% }) %>
+    </ul>
+</div>
+<% } %>
+
+<!-- PANEL UNGGULAN: PERBANDINGAN PERLENGKAPAN ANTAR PENCUCI (ANDIKA VS ASAI) -->
+<% if (washerComparison && washerComparison.washers && washerComparison.washers.length > 0) { %>
+<div class="card shadow-sm border-primary mb-4">
+    <div class="card-header bg-primary text-white d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+            <span class="fw-bold"><%= isOwnerUser ? '👥 Perbandingan Perlengkapan Pegangan Antar Pencuci' : '👥 Daftar Perlengkapan Pegangan Pencuci' %></span>
+            <small class="d-block text-light opacity-75">
+                <%= isOwnerUser ? 'Jumlah motor dihitung khusus dari motor yang dicuci masing-masing pencuci agar adil dibandingkan' : 'Daftar perlengkapan aktif yang sedang dipegang oleh masing-masing pencuci' %>
+            </small>
+        </div>
+        <button type="button" class="btn btn-sm btn-light fw-bold" onclick="openQuickAssignModal()">
+            + Bagikan / Tambah ke Pencuci
+        </button>
+    </div>
+    <div class="card-body p-0">
+        <!-- Ringkasan Profil Pencuci -->
+        <div class="row g-2 p-3 bg-light border-bottom m-0">
+            <% washerComparison.washers.forEach(w => {
+                const wt = washerComparison.totals[w.name] || { totalMotors: 0, activeUnits: 0, activeItemsCount: 0, finishedCycles: 0, borosCount: 0 };
+            %>
+            <div class="col-12 col-md-6 col-lg-4">
+                <div class="card border shadow-sm h-100">
+                    <div class="card-body py-2 px-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <span class="fw-bold fs-6 text-dark">🧑 <%= w.name %></span>
+                            <% if (isOwnerUser) { %>
+                                <span class="badge bg-primary"><%= wt.totalMotors %> Motor Kumulatif</span>
                             <% } %>
-                            <% inventory.forEach((item, idx) => { %>
-                            <tr class="<%= item.stock <= item.min_stock ? 'table-danger' : '' %>">
-                                <td><%= idx+1 %></td>
-                                <td class="fw-bold"><%= item.name %></td>
-                                <td><%= item.unit %></td>
-                                <td class="fw-bold <%= item.stock <= item.min_stock ? 'text-danger' : item.stock <= item.min_stock+5 ? 'text-warning' : 'text-success' %>">
-                                    <%= item.stock %>
-                                </td>
-                                <td><%= item.min_stock %></td>
-                                <td>
-                                    <% if (item.stock <= 0) { %>
-                                        <span class="badge bg-danger">Habis</span>
-                                    <% } else if (item.stock <= item.min_stock) { %>
-                                        <span class="badge bg-danger">Menipis</span>
-                                    <% } else if (item.stock <= item.min_stock+5) { %>
-                                        <span class="badge bg-warning text-dark">Rendah</span>
+                        </div>
+                        <small class="text-muted d-block mt-1">
+                            Pegangan aktif: <strong><%= wt.activeUnits %> pcs</strong> (<%= wt.activeItemsCount %> jenis)
+                            <% if (isOwnerUser) { %>
+                                • Siklus selesai: <strong><%= wt.finishedCycles %></strong>
+                                <% if (wt.borosCount > 0) { %>
+                                    • <span class="text-danger fw-bold"><%= wt.borosCount %> boros</span>
+                                <% } %>
+                            <% } %>
+                        </small>
+                    </div>
+                </div>
+            </div>
+            <% }) %>
+        </div>
+
+        <div class="table-responsive">
+            <table class="table table-bordered table-hover mb-0 align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th style="min-width: 170px;">Perlengkapan</th>
+                        <% washerComparison.washers.forEach(w => { %>
+                            <th style="min-width: 220px;" class="text-center">
+                                Pegangan: <span class="text-primary"><%= w.name %></span>
+                            </th>
+                        <% }) %>
+                    </tr>
+                </thead>
+                <tbody>
+                    <% if (!washerComparison.rows || washerComparison.rows.length === 0) { %>
+                        <tr>
+                            <td colspan="<%= washerComparison.washers.length + 1 %>" class="text-center text-muted py-3">
+                                Belum ada perlengkapan kategori Peralatan. Tambahkan item atau bagikan alat ke pencuci.
+                            </td>
+                        </tr>
+                    <% } %>
+                    <% (washerComparison.rows || []).forEach(r => { const it = r.item; %>
+                    <tr>
+                        <td>
+                            <div class="fw-bold"><%= it.name %></div>
+                            <small class="text-muted d-block">Gudang: <strong><%= it.stock %> <%= it.unit %></strong></small>
+                            <% if (isOwnerUser) { %>
+                                <% if (it.unitBenchmark > 0) { %>
+                                    <span class="badge bg-info text-dark mt-1">
+                                        Patokan: <%= it.unitBenchmark %> motor/<%= it.unit %>
+                                        (<%= it.benchmarkSource === 'manual' ? 'Target' : 'Rata-rata' %>)
+                                    </span>
+                                <% } else { %>
+                                    <span class="badge bg-light text-dark border mt-1">⏳ Kalibrasi Data Awal</span>
+                                <% } %>
+                            <% } %>
+                        </td>
+                        <% washerComparison.washers.forEach(w => {
+                            const cell = r.byWasher[w.name] || { active: null, hist: null };
+                            const a = cell.active;
+                            const h = cell.hist;
+                        %>
+                        <td>
+                            <% if (a) { %>
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <span class="badge bg-dark"><%= a.quantity %> <%= it.unit %> aktif</span>
+                                    <small class="text-muted">Sejak <%= formatWitaDate(a.started_at) %></small>
+                                </div>
+                                <% if (isOwnerUser) { %>
+                                    <% if (a.effectiveTarget === 0) { %>
+                                        <div class="small fw-bold text-info-emphasis mb-1">
+                                            ⏳ Terpakai: <%= a.currentMotors %> motor
+                                            <% if (a.quantity > 1) { %>
+                                                <small class="fw-normal text-muted">(<%= a.motorsPerUnitNow %>/<%= it.unit %>)</small>
+                                            <% } %>
+                                        </div>
                                     <% } else { %>
-                                        <span class="badge bg-success">Aman</span>
+                                        <%
+                                            const cPct = Math.min(100, a.usagePercent);
+                                            const cBar = a.usageStatus === 'mendekati' ? 'bg-warning text-dark' : (a.usageStatus === 'melewati' ? 'bg-primary' : 'bg-success');
+                                        %>
+                                        <div class="progress mb-1" style="height: 14px;">
+                                            <div class="progress-bar <%= cBar %>" style="width: <%= Math.max(cPct, 10) %>%; font-size: 0.7rem;"><%= a.usagePercent %>%</div>
+                                        </div>
+                                        <div class="small fw-semibold mb-1 <%= a.usageStatus === 'mendekati' ? 'text-warning-emphasis' : (a.usageStatus === 'melewati' ? 'text-primary' : 'text-success') %>">
+                                            <%= a.usageStatus === 'mendekati' ? '🟡' : (a.usageStatus === 'melewati' ? '✨' : '🟢') %>
+                                            <%= a.currentMotors %> / <%= a.effectiveTarget %> motor
+                                            <% if (a.quantity > 1) { %>
+                                                <small class="text-muted fw-normal">(<%= a.motorsPerUnitNow %>/<%= it.unit %>)</small>
+                                            <% } %>
+                                        </div>
                                     <% } %>
-                                </td>
-                                <td class="text-end">
-                                    <form action="/inventory/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus barang <%= item.name %>? Stok <%= item.stock %> <%= item.unit %> akan hilang permanen.')">
-                                        <input type="hidden" name="id" value="<%= item.id %>">
-                                        <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
-                                    </form>
-                                </td>
-                            </tr>
-                            <% }) %>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
 
-        <div class="card shadow-sm mt-4">
-            <div class="card-header bg-secondary text-white d-flex justify-content-between align-items-center">
-                <span>History Stok (20 terbaru)</span>
-                <small class="badge bg-light text-dark"><%= history.length %> mutasi</small>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="table table-sm table-hover mb-0">
-                        <thead class="table-light">
-                            <tr>
-                                <th>Waktu</th>
-                                <th>Barang</th>
-                                <th>Tipe</th>
-                                <th>Jumlah</th>
-                                <th>Stok</th>
-                                <th>Admin</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <% if (history.length===0) { %>
-                                <tr><td colspan="6" class="text-center text-muted py-3">Belum ada mutasi. Update stok untuk melihat history.</td></tr>
+                                    <% if (h) { %>
+                                        <div class="small text-muted border-top pt-1 mt-1">
+                                            Riwayat <%= w.name %>: <strong><%= h.count %>x</strong> • rata² <strong><%= h.avgPerUnit %> motor/<%= it.unit %></strong>
+                                            <% if (h.borosCount > 0) { %>
+                                                <span class="badge bg-danger"><%= h.borosCount %> boros</span>
+                                            <% } %>
+                                        </div>
+                                    <% } %>
+                                <% } %>
+
+                                <div class="d-flex flex-wrap gap-1 mt-2">
+                                    <button type="button" class="btn btn-sm <%= (isOwnerUser && (a.usageStatus === 'mendekati' || a.usageStatus === 'melewati')) ? 'btn-warning text-dark' : 'btn-outline-primary' %> py-0 px-2"
+                                        data-assignment-id="<%= a.id %>"
+                                        data-id="<%= it.id %>"
+                                        data-name="<%= it.name %>"
+                                        data-holder="<%= a.holder_name %>"
+                                        data-unit="<%= it.unit %>"
+                                        data-stock="<%= it.stock %>"
+                                        data-active-qty="<%= a.quantity %>"
+                                        data-started-label="<%= formatWitaDate(a.started_at) %>"
+                                        data-motors="<%= isOwnerUser ? a.currentMotors : '' %>"
+                                        data-target="<%= isOwnerUser ? a.effectiveTarget : 0 %>"
+                                        data-early-min="<%= isOwnerUser ? a.earlyMinMotors : 0 %>"
+                                        data-is-early="<%= (isOwnerUser && a.isEarlyNow) ? '1' : '0' %>"
+                                        onclick="openFinishCycleModal(this)">
+                                        🔄 Ganti
+                                    </button>
+                                    <% if (isOwnerUser) { %>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
+                                        data-assignment-id="<%= a.id %>"
+                                        data-item-name="<%= it.name %>"
+                                        data-unit="<%= it.unit %>"
+                                        data-holder="<%= a.holder_name %>"
+                                        data-qty="<%= a.quantity %>"
+                                        data-started-label="<%= formatWitaDate(a.started_at) %>"
+                                        data-notes="<%= a.notes || '' %>"
+                                        onclick="openEditAssignModal(this)">
+                                        ✏️
+                                    </button>
+                                    <% } %>
+                                </div>
+                            <% } else { %>
+                                <div class="text-center py-2">
+                                    <small class="text-muted d-block mb-1">Belum pegang</small>
+                                    <% if (isOwnerUser && h) { %>
+                                        <small class="text-muted d-block mb-1">Riwayat: <%= h.count %>x (rata² <%= h.avgPerUnit %> mtr/<%= it.unit %>)</small>
+                                    <% } %>
+                                    <button type="button" class="btn btn-sm btn-outline-success py-0 px-2"
+                                        data-id="<%= it.id %>"
+                                        data-name="<%= it.name %>"
+                                        data-unit="<%= it.unit %>"
+                                        data-stock="<%= it.stock %>"
+                                        data-default-holder="<%= w.name %>"
+                                        onclick="openStartUseModal(this)">
+                                        + Bagikan
+                                    </button>
+                                </div>
                             <% } %>
-                            <% history.forEach(h=>{ %>
-                            <tr>
-                                <td><small><%= new Date(h.date).toLocaleString('id-ID') %></small></td>
-                                <td><span class="fw-bold"><%= h.item_name %></span> <small class="text-muted">#<%= h.inventory_id||'-' %></small></td>
-                                <td><span class="badge <%= h.type==='in'?'bg-success':'bg-danger' %>"><%= h.type==='in'?'Masuk':'Keluar' %></span></td>
-                                <td><%= h.quantity %></td>
-                                <td><small><%= h.stock_before %> → <strong><%= h.stock_after %></strong></small></td>
-                                <td><small><%= h.admin_name %></small></td>
-                            </tr>
-                            <% }) %>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-
-        <div class="alert alert-info mt-3">
-            <small><strong>5.5 & 5.6:</strong> Badge merah jika <code>stock ≤ min_stock</code>. History catat <code>before → after</code> + admin. Dashboard alert untuk low stock.</small>
+                        </td>
+                        <% }) %>
+                    </tr>
+                    <% }) %>
+                </tbody>
+            </table>
         </div>
     </div>
 </div>
+<% } %>
+
+<!-- PANEL DAFTAR STOK GUDANG & SEMUA SLOT PEMAKAIAN (UMUM & PENCUCI) -->
+<div class="card shadow-sm mb-4">
+    <div class="card-header bg-dark text-white d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+            <span class="fw-bold">📦 Daftar Stok Gudang & Semua Pemakaian Aktif</span>
+            <small class="d-block text-light opacity-75">Menampilkan stok tersimpan di gudang sekaligus unit yang sedang aktif dipakai oleh Outlet Umum maupun Pencuci</small>
+        </div>
+        <div class="btn-group btn-group-sm" role="group" id="categoryFilterGroup">
+            <button type="button" class="btn btn-light active" onclick="filterCategory('ALL', this)">Semua (<%= inventory.length %>)</button>
+            <button type="button" class="btn btn-outline-light" onclick="filterCategory('Bahan Habis Pakai', this)">Bahan Habis Pakai</button>
+            <button type="button" class="btn btn-outline-light" onclick="filterCategory('Peralatan', this)">Peralatan</button>
+        </div>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover mb-0 align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th>Perlengkapan</th>
+                        <th>Stok Gudang</th>
+                        <th style="min-width: 310px;"><%= isOwnerUser ? 'Unit Aktif Dipakai & Progres Motor' : 'Unit Sedang Aktif Dipakai' %></th>
+                        <th class="text-end">Aksi</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <% if (inventory.length === 0) { %>
+                        <tr><td colspan="4" class="text-center text-muted py-4">Belum ada perlengkapan. Tambahkan item di bawah.</td></tr>
+                    <% } %>
+                    <% inventory.forEach((item) => { %>
+                    <tr class="inv-row <%= (item.min_stock > 0 && item.stock <= item.min_stock) ? 'table-warning' : '' %>" data-category="<%= item.category %>">
+                        <td>
+                            <div class="fw-bold fs-6"><%= item.name %></div>
+                            <span class="badge <%= item.category === 'Peralatan' ? 'bg-secondary' : 'bg-primary' %>"><%= item.category %></span>
+                            <% if (isOwnerUser) { %>
+                                <% if (item.cycleCount > 0) { %>
+                                    <small class="text-muted d-block mt-1">Riwayat: <strong><%= item.cycleCount %> siklus</strong> • Rata² nyata: <strong><%= item.avgActualPerUnit %> motor/<%= item.unit %></strong></small>
+                                <% } else { %>
+                                    <small class="text-muted d-block mt-1">
+                                        <%= item.unitBenchmark > 0 ? ('Target Owner: ' + item.unitBenchmark + ' motor/' + item.unit) : 'Belum ada siklus selesai (Kalibrasi)' %>
+                                    </small>
+                                <% } %>
+                            <% } %>
+                        </td>
+                        <td>
+                            <div class="fw-bold fs-5 <%= (item.min_stock > 0 && item.stock <= item.min_stock) ? 'text-danger' : item.stock > 0 ? 'text-success' : 'text-secondary' %>">
+                                <%= item.stock %> <small class="fs-6 fw-normal text-dark"><%= item.unit %></small>
+                            </div>
+                            <small class="text-muted d-block">Min alert: <%= item.min_stock %></small>
+                            <% if (item.min_stock > 0 && item.stock <= 0) { %>
+                                <span class="badge bg-danger">Gudang Kosong</span>
+                            <% } else if (item.min_stock > 0 && item.stock <= item.min_stock) { %>
+                                <span class="badge bg-danger">Menipis</span>
+                            <% } else if (item.stock > 0) { %>
+                                <span class="badge bg-success">Gudang Aman</span>
+                            <% } else { %>
+                                <span class="badge bg-light text-dark border">Cadangan: 0</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (!item.assignments || item.assignments.length === 0) { %>
+                                <span class="badge bg-light text-dark border mb-1">⚪ Belum Ada Unit Aktif Dipakai</span>
+                                <div class="small text-muted">
+                                    Klik <strong>▶️ Mulai Pakai / Bagikan</strong> untuk mulai menghitung motor (Outlet Umum atau Pencuci).
+                                </div>
+                            <% } else { %>
+                                <div class="d-flex flex-column gap-2">
+                                    <% item.assignments.forEach(a => { %>
+                                    <div class="p-2 border rounded bg-light">
+                                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-1 mb-1">
+                                            <div>
+                                                <span class="badge <%= a.holder_name === 'Outlet (Umum)' ? 'bg-dark' : 'bg-primary' %>"><%= a.holder_name %></span>
+                                                <strong class="small ms-1"><%= a.quantity %> <%= item.unit %></strong>
+                                                <small class="text-muted ms-1">• sejak <%= formatWitaDate(a.started_at) %></small>
+                                            </div>
+                                            <div class="d-flex gap-1">
+                                                <button type="button" class="btn btn-sm <%= (isOwnerUser && (a.usageStatus === 'mendekati' || a.usageStatus === 'melewati')) ? 'btn-warning text-dark' : 'btn-outline-primary' %> py-0 px-2"
+                                                    data-assignment-id="<%= a.id %>"
+                                                    data-id="<%= item.id %>"
+                                                    data-name="<%= item.name %>"
+                                                    data-holder="<%= a.holder_name %>"
+                                                    data-unit="<%= item.unit %>"
+                                                    data-stock="<%= item.stock %>"
+                                                    data-active-qty="<%= a.quantity %>"
+                                                    data-started-label="<%= formatWitaDate(a.started_at) %>"
+                                                    data-motors="<%= isOwnerUser ? a.currentMotors : '' %>"
+                                                    data-target="<%= isOwnerUser ? a.effectiveTarget : 0 %>"
+                                                    data-early-min="<%= isOwnerUser ? a.earlyMinMotors : 0 %>"
+                                                    data-is-early="<%= (isOwnerUser && a.isEarlyNow) ? '1' : '0' %>"
+                                                    onclick="openFinishCycleModal(this)">
+                                                    🔄 Habis / Ganti
+                                                </button>
+                                                <% if (isOwnerUser) { %>
+                                                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
+                                                    data-assignment-id="<%= a.id %>"
+                                                    data-item-name="<%= item.name %>"
+                                                    data-unit="<%= item.unit %>"
+                                                    data-holder="<%= a.holder_name %>"
+                                                    data-qty="<%= a.quantity %>"
+                                                    data-started-label="<%= formatWitaDate(a.started_at) %>"
+                                                    data-notes="<%= a.notes || '' %>"
+                                                    onclick="openEditAssignModal(this)">
+                                                    ✏️
+                                                </button>
+                                                <% } %>
+                                            </div>
+                                        </div>
+
+                                        <% if (isOwnerUser) { %>
+                                            <% if (a.effectiveTarget === 0) { %>
+                                                <div class="progress" style="height: 15px;">
+                                                    <div class="progress-bar progress-bar-striped progress-bar-animated bg-info text-dark fw-bold" style="width: 100%; font-size: 0.72rem;">
+                                                        ⏳ Kalibrasi: <%= a.currentMotors %> motor<% if (a.quantity > 1) { %> (<%= a.motorsPerUnitNow %>/<%= item.unit %>)<% } %>
+                                                    </div>
+                                                </div>
+                                            <% } else { %>
+                                                <%
+                                                    const barPct = Math.min(100, a.usagePercent);
+                                                    const barClass = a.usageStatus === 'mendekati' ? 'bg-warning text-dark' : (a.usageStatus === 'melewati' ? 'bg-primary' : 'bg-success');
+                                                %>
+                                                <div class="progress mb-1" style="height: 14px;">
+                                                    <div class="progress-bar <%= barClass %> fw-bold" style="width: <%= Math.max(barPct, 8) %>%; font-size: 0.7rem;"><%= a.usagePercent %>%</div>
+                                                </div>
+                                                <div class="small <%= a.usageStatus === 'mendekati' ? 'text-warning-emphasis' : (a.usageStatus === 'melewati' ? 'text-primary' : 'text-success') %> fw-semibold">
+                                                    <%= a.usageStatus === 'mendekati' ? '🟡 Mendekati' : (a.usageStatus === 'melewati' ? '✨ Lewat Target' : '🟢 Normal') %>:
+                                                    <%= a.currentMotors %> / <%= a.effectiveTarget %> motor
+                                                    <% if (a.usageStatus !== 'melewati') { %> (sisa ± <%= a.remainingMotors %>)<% } %>
+                                                </div>
+                                            <% } %>
+                                        <% } %>
+                                    </div>
+                                    <% }) %>
+                                </div>
+                            <% } %>
+                        </td>
+                        <td class="text-end">
+                            <div class="d-flex flex-wrap justify-content-end gap-1">
+                                <button type="button" class="btn btn-sm btn-success fw-bold"
+                                    data-id="<%= item.id %>"
+                                    data-name="<%= item.name %>"
+                                    data-unit="<%= item.unit %>"
+                                    data-stock="<%= item.stock %>"
+                                    data-default-holder="<%= item.category === 'Peralatan' && pencuciWorkers.length > 0 ? pencuciWorkers[0].name : 'Outlet (Umum)' %>"
+                                    onclick="openStartUseModal(this)">
+                                    ▶️ Mulai / Bagikan
+                                </button>
+                                <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    data-id="<%= item.id %>"
+                                    data-name="<%= item.name %>"
+                                    data-category="<%= item.category %>"
+                                    data-unit="<%= item.unit %>"
+                                    data-min-stock="<%= item.min_stock %>"
+                                    data-target-motors="<%= item.target_motors %>"
+                                    onclick="openEditItemModal(this)">
+                                    ✏️ Edit Item
+                                </button>
+                                <form action="/inventory/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus barang <%= item.name %>? Stok <%= item.stock %> <%= item.unit %>, pegangan aktif, dan riwayat siklusnya akan dihapus.')">
+                                    <input type="hidden" name="id" value="<%= item.id %>">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
+                                </form>
+                            </div>
+                        </td>
+                    </tr>
+                    <% }) %>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- FORM TAMBAH PERLENGKAPAN BARU & UPDATE STOK GUDANG -->
+<div class="row g-3 mb-4">
+    <div class="col-md-6" id="cardTambahPerlengkapan">
+        <div class="card shadow-sm h-100">
+            <div class="card-header bg-info text-white fw-bold">➕ Tambah Perlengkapan / Peralatan Baru (Kapan Saja)</div>
+            <div class="card-body">
+                <% if (quickPresets.length > 0) { %>
+                <div class="mb-3">
+                    <small class="text-muted d-block mb-1 fw-bold">Template Cepat (klik untuk isi otomatis):</small>
+                    <div class="d-flex flex-wrap gap-1">
+                        <% quickPresets.forEach(p => { %>
+                            <button type="button" class="btn btn-sm btn-outline-info text-dark"
+                                data-name="<%= p.name %>"
+                                data-category="<%= p.category %>"
+                                data-unit="<%= p.unit %>"
+                                data-min="<%= p.min %>"
+                                onclick="fillPresetItem(this)">
+                                + <%= p.name %>
+                            </button>
+                        <% }) %>
+                    </div>
+                </div>
+                <% } %>
+
+                <form action="/inventory/add" method="POST" onsubmit="return validateStokAdd(this)">
+                    <div class="row g-2 mb-2">
+                        <div class="col-7">
+                            <label class="form-label small fw-bold mb-1">Nama Perlengkapan / Bahan *</label>
+                            <input type="text" id="inputAddName" name="name" class="form-control form-control-sm" required minlength="2" maxlength="50" placeholder="Kanebo, Sikat, Semir Ban, dll...">
+                        </div>
+                        <div class="col-5">
+                            <label class="form-label small fw-bold mb-1">Kategori</label>
+                            <select id="inputAddCategory" name="category" class="form-select form-select-sm" required>
+                                <option value="Peralatan">Peralatan</option>
+                                <option value="Bahan Habis Pakai">Bahan Habis Pakai</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-4">
+                            <label class="form-label small fw-bold mb-1">Satuan *</label>
+                            <select id="inputAddUnit" name="unit" class="form-select form-select-sm" required>
+                                <option value="pcs">pcs</option>
+                                <option value="botol">botol</option>
+                                <option value="dirigen">dirigen</option>
+                                <option value="liter">liter</option>
+                                <option value="kg">kg</option>
+                                <option value="pack">pack</option>
+                                <option value="set">set</option>
+                                <option value="unit">unit</option>
+                            </select>
+                        </div>
+                        <div class="col-4">
+                            <label class="form-label small fw-bold mb-1">Stok Gudang</label>
+                            <input type="number" name="initial_stock" class="form-control form-control-sm" min="0" step="1" value="0">
+                        </div>
+                        <div class="col-4">
+                            <label class="form-label small fw-bold mb-1">Min Alert</label>
+                            <input type="number" id="inputAddMin" name="min_stock" class="form-control form-control-sm" min="0" step="1" value="0">
+                        </div>
+                    </div>
+                    <% if (isOwnerUser) { %>
+                    <div class="mb-2">
+                        <label class="form-label small fw-bold mb-1">Target Batas Pemakaian per Unit (Motor)</label>
+                        <input type="number" name="target_motors" class="form-control form-control-sm" min="0" step="1" value="0" placeholder="0 = Mode Kalibrasi Otomatis">
+                        <small class="text-muted">Biarkan <strong>0</strong> jika belum ada data awal (otomatis kumpulkan data nyata).</small>
+                    </div>
+                    <% } %>
+                    <div class="p-2 bg-light border rounded mb-3">
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="start_now" value="1" id="checkAddStartNow" onchange="document.getElementById('addStartFieldsWrap').style.display = this.checked ? 'block' : 'none'">
+                            <label class="form-check-label small fw-bold" for="checkAddStartNow">
+                                Langsung aktifkan / bagikan unit dipakai sekarang?
+                            </label>
+                        </div>
+                        <div id="addStartFieldsWrap" style="display:none" class="mt-2">
+                            <div class="row g-2">
+                                <div class="col-7">
+                                    <label class="form-label small mb-1">Pemegang:</label>
+                                    <select name="holder_name" class="form-select form-select-sm">
+                                        <option value="Outlet (Umum)">Outlet (Umum)</option>
+                                        <% if (pencuciWorkers.length > 0) { %>
+                                            <option value="ALL_PENCUCI">👥 Semua Pencuci (masing-masing)</option>
+                                            <% pencuciWorkers.forEach(w => { %>
+                                                <option value="<%= w.name %>">🧑 <%= w.name %></option>
+                                            <% }) %>
+                                        <% } %>
+                                        <% otherWorkers.forEach(w => { %>
+                                            <option value="<%= w.name %>"><%= w.name %> (<%= w.role %>)</option>
+                                        <% }) %>
+                                    </select>
+                                </div>
+                                <div class="col-5">
+                                    <label class="form-label small mb-1">Qty / Pemegang:</label>
+                                    <input type="number" name="assign_qty" class="form-control form-control-sm" min="1" step="1" value="1">
+                                </div>
+                            </div>
+                            <div class="mt-2">
+                                <label class="form-label small mb-1">Mulai dipakai sejak tanggal (opsional, WITA):</label>
+                                <input type="date" name="start_date" class="form-control form-control-sm">
+                            </div>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-info w-100 text-white fw-bold">+ Simpan Perlengkapan Baru</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-6">
+        <div class="card shadow-sm h-100">
+            <div class="card-header bg-secondary text-white fw-bold">📦 Update Stok Gudang (Masuk / Keluar Manual)</div>
+            <div class="card-body">
+                <form action="/inventory/update" method="POST" onsubmit="return validateStokUpdate(this)">
+                    <div class="mb-2">
+                        <label class="form-label small fw-bold mb-1">Pilih Barang</label>
+                        <select name="id" id="updSelectId" class="form-select form-select-sm" required onchange="checkUpdateStockGuide()">
+                            <option value="">-- Pilih Barang --</option>
+                            <% inventory.forEach(item => { %>
+                                <option value="<%= item.id %>"
+                                    data-active-qty="<%= item.active_qty %>">
+                                    <%= item.name %> (gudang: <%= item.stock %> <%= item.unit %><%= item.active_qty > 0 ? ', aktif dipakai: ' + item.active_qty : '' %>)
+                                </option>
+                            <% }) %>
+                        </select>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label class="form-label small fw-bold mb-1">Tipe Mutasi</label>
+                            <select name="type" id="updSelectType" class="form-select form-select-sm" required onchange="checkUpdateStockGuide()">
+                                <option value="in">Masuk (In / Restock)</option>
+                                <option value="out">Keluar (Out / Koreksi Gudang)</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label small fw-bold mb-1">Jumlah</label>
+                            <input type="number" name="quantity" class="form-control form-control-sm" required min="1" step="1" placeholder="1">
+                        </div>
+                    </div>
+                    <div id="updActiveGuide" class="alert alert-warning py-2 px-2 small mb-2" style="display:none"></div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-bold mb-1">Keterangan / Alasan (opsional)</label>
+                        <input type="text" name="reason" class="form-control form-control-sm" maxlength="100" placeholder="Restock belanja, koreksi gudang...">
+                    </div>
+                    <button type="submit" class="btn btn-primary w-100 fw-bold">Simpan Mutasi Stok</button>
+                </form>
+                <div class="alert alert-light border mt-3 mb-0 py-2">
+                    <small class="text-muted"><strong>Tips:</strong> Untuk mengganti alat pegangan pencuci (misal Kanebo Andika robek), klik tombol <strong>🔄 Ganti</strong> pada baris/kotak pencuci yang bersangkutan.</small>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- RIWAYAT SIKLUS PEMAKAIAN VS MOTOR (KHUSUS OWNER) -->
+<% if (isOwnerUser) { %>
+<div class="card shadow-sm mb-4">
+    <div class="card-header bg-primary text-white d-flex justify-content-between align-items-center">
+        <span class="fw-bold">🏁 Riwayat Siklus Pemakaian Perlengkapan (Data Nyata Outlet & Pencuci)</span>
+        <small class="badge bg-light text-dark"><%= cycles.length %> siklus</small>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-sm table-hover mb-0 align-middle">
+                <thead class="table-light">
+                    <tr>
+                        <th>Perlengkapan</th>
+                        <th>Pemegang</th>
+                        <th>Periode Pakai (WITA)</th>
+                        <th>Motor Dicuci</th>
+                        <th>Patokan Target</th>
+                        <th>Status</th>
+                        <th>Alasan & Catatan</th>
+                        <th>Admin</th>
+                        <% if (isOwnerUser) { %><th class="text-end">Aksi</th><% } %>
+                    </tr>
+                </thead>
+                <tbody>
+                    <% if (cycles.length === 0) { %>
+                        <tr><td colspan="<%= isOwnerUser ? 9 : 8 %>" class="text-center text-muted py-3">Belum ada siklus selesai. Saat alat habis atau diganti, klik "🔄 Ganti" / "🔄 Habis / Ganti".</td></tr>
+                    <% } %>
+                    <% cycles.forEach(c => { %>
+                    <tr class="<%= c.status === 'boros' ? 'table-danger' : '' %>">
+                        <td>
+                            <span class="fw-bold"><%= c.item_name %></span>
+                            <small class="text-muted d-block"><%= c.quantity %> unit</small>
+                        </td>
+                        <td><span class="badge <%= (c.holder_name || 'Outlet (Umum)') === 'Outlet (Umum)' ? 'bg-dark' : 'bg-primary' %>"><%= c.holder_name || 'Outlet (Umum)' %></span></td>
+                        <td>
+                            <small class="d-block">Mulai: <%= formatWitaDate(c.started_at) %></small>
+                            <small class="d-block">Selesai: <%= formatWitaDate(c.ended_at) %></small>
+                        </td>
+                        <td>
+                            <strong><%= c.motors_used %> motor</strong>
+                            <% if (c.quantity > 1) { %>
+                                <small class="text-muted d-block">(<%= c.motors_per_unit %> motor/unit)</small>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (!c.target_expected || c.target_expected <= 0) { %>
+                                <span class="text-muted small">Data Awal (Kalibrasi)</span>
+                            <% } else { %>
+                                <% const diff = c.motors_used - c.target_expected; %>
+                                <span><%= c.target_expected %> motor</span>
+                                <small class="d-block fw-bold <%= diff >= 0 ? 'text-success' : 'text-danger' %>">
+                                    (<%= diff >= 0 ? '+' : '' %><%= diff %> motor)
+                                </small>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (c.status === 'kalibrasi') { %>
+                                <span class="badge bg-info text-dark">⏳ Data Awal</span>
+                            <% } else if (c.status === 'boros') { %>
+                                <span class="badge bg-danger">🔴 Terlalu Cepat</span>
+                            <% } else if (c.status === 'mendekati') { %>
+                                <span class="badge bg-warning text-dark">🟡 Hampir Target</span>
+                            <% } else { %>
+                                <span class="badge bg-success">🟢 Awet / Normal</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <small class="fw-semibold d-block"><%= c.reason || '-' %></small>
+                            <% if (c.notes) { %><small class="text-muted"><%= c.notes %></small><% } %>
+                        </td>
+                        <td><small><%= c.recorded_by || '-' %></small></td>
+                        <% if (isOwnerUser) { %>
+                        <td class="text-end">
+                            <form action="/inventory/cycle/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus riwayat siklus <%= c.item_name %> (<%= c.holder_name || "Outlet" %>) ini?')">
+                                <input type="hidden" name="cycle_id" value="<%= c.id %>">
+                                <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-2">Hapus</button>
+                            </form>
+                        </td>
+                        <% } %>
+                    </tr>
+                    <% }) %>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+<% } %>
+
+<!-- HISTORY MUTASI STOK GUDANG -->
+<div class="card shadow-sm">
+    <div class="card-header bg-secondary text-white d-flex justify-content-between align-items-center">
+        <span>🧾 History Mutasi Stok Gudang (30 terbaru)</span>
+        <small class="badge bg-light text-dark"><%= history.length %> mutasi</small>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-sm table-hover mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th>Waktu (WITA)</th>
+                        <th>Barang</th>
+                        <th>Tipe</th>
+                        <th>Jumlah</th>
+                        <th>Stok Gudang</th>
+                        <th>Keterangan / Pemegang</th>
+                        <th>Admin</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <% if (history.length === 0) { %>
+                        <tr><td colspan="7" class="text-center text-muted py-3">Belum ada mutasi stok gudang.</td></tr>
+                    <% } %>
+                    <% history.forEach(h => { %>
+                    <tr>
+                        <td><small><%= formatWitaDate(h.date, true) %></small></td>
+                        <td><span class="fw-bold"><%= h.item_name %></span> <small class="text-muted">#<%= h.inventory_id || '-' %></small></td>
+                        <td><span class="badge <%= h.type === 'in' ? 'bg-success' : 'bg-danger' %>"><%= h.type === 'in' ? 'Masuk' : 'Keluar' %></span></td>
+                        <td><%= h.quantity %></td>
+                        <td><small><%= h.stock_before %> → <strong><%= h.stock_after %></strong></small></td>
+                        <td><small><%= h.reason || '-' %><%= (isOwnerUser && h.motors_at_event !== null && h.motors_at_event !== undefined && h.motors_at_event > 0) ? (' (' + h.motors_at_event + ' motor)') : '' %></small></td>
+                        <td><small><%= h.admin_name %></small></td>
+                    </tr>
+                    <% }) %>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- MODAL 1: MULAI PAKAI / BAGIKAN KE PENCUCI -->
+<div class="modal fade" id="modalStartUse" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <form action="/inventory/start-use" method="POST" class="modal-content">
+            <div class="modal-header bg-success text-white">
+                <h5 class="modal-title">▶️ Mulai Pakai / Bagikan Perlengkapan</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3" id="startUseSelectWrap" style="display:none">
+                    <label class="form-label fw-bold small">Pilih Perlengkapan *</label>
+                    <select id="startUseItemSelect" class="form-select" onchange="onStartUseItemChange()">
+                        <option value="">-- Pilih Barang --</option>
+                        <% inventory.forEach(item => { %>
+                            <option value="<%= item.id %>" data-name="<%= item.name %>" data-unit="<%= item.unit %>" data-stock="<%= item.stock %>">
+                                <%= item.name %> (gudang: <%= item.stock %> <%= item.unit %>)
+                            </option>
+                        <% }) %>
+                    </select>
+                </div>
+                <input type="hidden" name="id" id="startUseId">
+                <div class="alert alert-light border py-2 mb-3">
+                    Barang: <strong id="startUseName">-</strong><br>
+                    Stok gudang tersedia: <strong id="startUseStockLabel">0</strong>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-bold small">Dipegang Oleh (Pemegang)</label>
+                    <select name="holder_name" id="startUseHolder" class="form-select" required>
+                        <option value="Outlet (Umum)">Outlet (Umum) — hitung semua motor outlet</option>
+                        <% pencuciWorkers.forEach(w => { %>
+                            <option value="<%= w.name %>">🧑 Pencuci: <%= w.name %> (hitung motor <%= w.name %> saja)</option>
+                        <% }) %>
+                        <% otherWorkers.forEach(w => { %>
+                            <option value="<%= w.name %>"><%= w.name %> (<%= w.role %>)</option>
+                        <% }) %>
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label fw-bold small">Sumber Unit yang Dipakai</label>
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="use_mode" id="modeFromStock" value="from_stock" checked>
+                        <label class="form-check-label small" for="modeFromStock">
+                            Ambil unit baru dari Stok Gudang <strong>(kurangi stok gudang)</strong>
+                        </label>
+                    </div>
+                    <div class="form-check mt-1">
+                        <input class="form-check-input" type="radio" name="use_mode" id="modeAlreadyOpen" value="already_open">
+                        <label class="form-check-label small" for="modeAlreadyOpen">
+                            Unit sudah dipegang / terbuka sebelumnya <strong>(stok gudang tidak dikurangi lagi)</strong>
+                        </label>
+                    </div>
+                </div>
+                <div class="row g-2 mb-2">
+                    <div class="col-4">
+                        <label class="form-label fw-bold small">Jumlah Unit</label>
+                        <input type="number" name="quantity" id="startUseQty" class="form-control" min="1" step="1" value="1" required>
+                    </div>
+                    <div class="col-8">
+                        <label class="form-label fw-bold small">Mulai Dipakai Sejak (opsional, WITA)</label>
+                        <input type="datetime-local" name="start_date" id="startUseDate" class="form-control">
+                        <small class="text-muted">Biarkan kosong untuk mulai sekarang.</small>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Batal</button>
+                <button type="submit" class="btn btn-success fw-bold">Simpan & Mulai Pantau</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- MODAL 2: HABIS / GANTI BARU -->
+<div class="modal fade" id="modalFinishCycle" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <form action="/inventory/finish-cycle" method="POST" class="modal-content" onsubmit="return validateFinishCycle(this)">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title">🔄 Selesai Pakai / Ganti Unit Baru</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" name="assignment_id" id="finishAssignmentId">
+                <input type="hidden" name="id" id="finishId">
+                <div class="card bg-light border-0 mb-3">
+                    <div class="card-body py-2 px-3">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <span class="fw-bold fs-6" id="finishName">-</span>
+                            <span class="badge bg-primary" id="finishHolderBadge">-</span>
+                        </div>
+                        <div class="small text-muted" id="finishStartedInfo">-</div>
+                        <% if (isOwnerUser) { %>
+                        <div class="mt-1 fs-5 fw-bold text-primary" id="finishMotorsInfo">-</div>
+                        <% } %>
+                    </div>
+                </div>
+
+                <% if (isOwnerUser) { %>
+                <div id="finishEarlyAlert" class="alert alert-danger py-2 mb-3" style="display:none">
+                    <div class="fw-bold">⚠️ Terlalu Cepat / Indikasi Boros!</div>
+                    <div class="small" id="finishEarlyText">-</div>
+                    <div class="small mt-1 fw-semibold">Wajib memilih alasan penggantian di bawah ini.</div>
+                </div>
+
+                <div id="finishKalibrasiInfo" class="alert alert-info py-2 mb-3 small" style="display:none">
+                    ⏳ <strong>Mode Kalibrasi Data Awal:</strong> Angka motor ini akan disimpan sebagai patokan standar nyata pertama.
+                </div>
+                <% } %>
+
+                <div class="mb-3">
+                    <label class="form-label fw-bold small" id="finishReasonLabel">Alasan Habis / Diganti</label>
+                    <select name="reason" id="finishReason" class="form-select">
+                        <option value="Habis / Aus Wajar">Habis / Aus Wajar</option>
+                        <option value="Robek / Rusak / Patah">Robek / Rusak / Patah</option>
+                        <option value="Hilang / Tercecer">Hilang / Tercecer</option>
+                        <option value="Motor Sangat Kotor / Ekstrem">Motor Sangat Kotor / Ekstrem</option>
+                        <option value="Tambah Unit Cadangan">Tambah Unit Cadangan</option>
+                        <option value="Lainnya">Lainnya (tulis di catatan)</option>
+                    </select>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label fw-bold small">Catatan Tambahan</label>
+                    <input type="text" name="notes" id="finishNotes" class="form-control" maxlength="120" placeholder="Keterangan singkat kondisi alat/bahan...">
+                </div>
+
+                <div class="p-2 border rounded bg-light mb-2">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="replace_now" value="1" id="finishReplaceNow" onchange="document.getElementById('finishReplaceQtyWrap').style.display = this.checked ? 'flex' : 'none'">
+                        <label class="form-check-label fw-bold small" for="finishReplaceNow">
+                            Langsung ambil unit pengganti baru dari Stok Gudang
+                        </label>
+                    </div>
+                    <div id="finishReplaceQtyWrap" class="row g-2 mt-1 align-items-center">
+                        <div class="col-5">
+                            <label class="small text-muted">Jumlah baru:</label>
+                            <input type="number" name="replace_qty" id="finishReplaceQty" class="form-control form-control-sm" min="1" step="1" value="1">
+                        </div>
+                        <div class="col-7">
+                            <small class="text-muted" id="finishStockNote">-</small>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Batal</button>
+                <button type="submit" class="btn btn-primary fw-bold">Simpan & Selesaikan Siklus</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- MODAL 3: EDIT ITEM & TARGET BATAS -->
+<div class="modal fade" id="modalEditItem" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <form action="/inventory/edit" method="POST" class="modal-content">
+            <div class="modal-header bg-secondary text-white">
+                <h5 class="modal-title">✏️ Edit Pengaturan Perlengkapan</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" name="id" id="editId">
+                <div class="mb-2">
+                    <label class="form-label fw-bold small">Nama Barang</label>
+                    <input type="text" name="name" id="editName" class="form-control" required minlength="2" maxlength="50">
+                </div>
+                <div class="row g-2 mb-2">
+                    <div class="col-6">
+                        <label class="form-label fw-bold small">Kategori</label>
+                        <select name="category" id="editCategory" class="form-select" required>
+                            <option value="Peralatan">Peralatan</option>
+                            <option value="Bahan Habis Pakai">Bahan Habis Pakai</option>
+                        </select>
+                    </div>
+                    <div class="col-3">
+                        <label class="form-label fw-bold small">Satuan</label>
+                        <select name="unit" id="editUnit" class="form-select" required>
+                            <option value="pcs">pcs</option>
+                            <option value="botol">botol</option>
+                            <option value="dirigen">dirigen</option>
+                            <option value="liter">liter</option>
+                            <option value="kg">kg</option>
+                            <option value="pack">pack</option>
+                            <option value="set">set</option>
+                            <option value="unit">unit</option>
+                        </select>
+                    </div>
+                    <div class="col-3">
+                        <label class="form-label fw-bold small">Min Stok</label>
+                        <input type="number" name="min_stock" id="editMinStock" class="form-control" min="0" step="1" required>
+                    </div>
+                </div>
+                <% if (isOwnerUser) { %>
+                <div class="mb-2">
+                    <label class="form-label fw-bold small">Target Batas Pakai (Motor per Unit)</label>
+                    <input type="number" name="target_motors" id="editTargetMotors" class="form-control" min="0" step="1">
+                    <small class="text-muted">
+                        Isi <strong>0</strong> agar sistem otomatis menggunakan rata-rata nyata dari Mode Kalibrasi, atau isi angka target manual (misal 150).
+                    </small>
+                </div>
+                <% } %>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Batal</button>
+                <button type="submit" class="btn btn-primary fw-bold">Simpan Perubahan</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<% if (isOwnerUser) { %>
+<!-- MODAL 4: EDIT PEGANGAN PENCUCI (KHUSUS OWNER) -->
+<div class="modal fade" id="modalEditAssign" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-dark text-white">
+                <h5 class="modal-title">✏️ Edit Pegangan Alat Pencuci</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+            </div>
+            <form action="/inventory/assign-edit" method="POST">
+                <div class="modal-body">
+                    <input type="hidden" name="assignment_id" id="editAssignId">
+                    <div class="alert alert-light border py-2 mb-2">
+                        Perlengkapan: <strong id="editAssignItem">-</strong>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-8">
+                            <label class="form-label fw-bold small">Pemegang</label>
+                            <select name="holder_name" id="editAssignHolder" class="form-select" required>
+                                <option value="Outlet (Umum)">Outlet (Umum)</option>
+                                <% pencuciWorkers.forEach(w => { %>
+                                    <option value="<%= w.name %>"><%= w.name %></option>
+                                <% }) %>
+                                <% otherWorkers.forEach(w => { %>
+                                    <option value="<%= w.name %>"><%= w.name %></option>
+                                <% }) %>
+                            </select>
+                        </div>
+                        <div class="col-4">
+                            <label class="form-label fw-bold small">Qty (<span id="editAssignUnit">pcs</span>)</label>
+                            <input type="number" name="quantity" id="editAssignQty" class="form-control" min="1" step="1" required>
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label fw-bold small">Koreksi Waktu Mulai Pakai (WITA, opsional)</label>
+                        <input type="datetime-local" name="start_date" id="editAssignDate" class="form-control">
+                        <small class="text-muted" id="editAssignStartedCurrent">-</small>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label fw-bold small">Catatan</label>
+                        <input type="text" name="notes" id="editAssignNotes" class="form-control" maxlength="100">
+                    </div>
+                </div>
+                <div class="modal-footer justify-content-between">
+                    <button type="button" class="btn btn-outline-danger btn-sm" onclick="submitDeleteAssign()">Batalkan Pegangan Ini</button>
+                    <div>
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Tutup</button>
+                        <button type="submit" class="btn btn-primary fw-bold">Simpan Pegangan</button>
+                    </div>
+                </div>
+            </form>
+            <form id="formDeleteAssign" action="/inventory/assign-delete" method="POST" style="display:none">
+                <input type="hidden" name="assignment_id" id="delAssignId">
+                <input type="hidden" name="return_to_stock" id="delAssignReturn" value="0">
+            </form>
+        </div>
+    </div>
+</div>
+<% } %>
+
 <script>
-function validateStokAdd(form){
-    const name=form.name.value.trim();
-    if(name.length<2){ alert('Validasi gagal: Nama barang min 2 karakter'); form.name.focus(); return false; }
-    const minS=parseFloat(form.min_stock.value);
-    if(isNaN(minS) || minS<0){ alert('Min stok harus ≥0'); return false; }
+function fillPresetItem(btn) {
+    document.getElementById('inputAddName').value = btn.dataset.name || '';
+    document.getElementById('inputAddCategory').value = btn.dataset.category || 'Peralatan';
+    document.getElementById('inputAddUnit').value = btn.dataset.unit || 'pcs';
+    document.getElementById('inputAddMin').value = btn.dataset.min || '0';
+    document.getElementById('inputAddName').focus();
+}
+
+function filterCategory(cat, btn) {
+    document.querySelectorAll('#categoryFilterGroup button').forEach(b => {
+        b.classList.remove('active', 'btn-light');
+        b.classList.add('btn-outline-light');
+    });
+    btn.classList.remove('btn-outline-light');
+    btn.classList.add('active', 'btn-light');
+    document.querySelectorAll('tr.inv-row').forEach(row => {
+        row.style.display = (cat === 'ALL' || row.dataset.category === cat) ? '' : 'none';
+    });
+}
+
+function checkUpdateStockGuide() {
+    const sel = document.getElementById('updSelectId');
+    const typeSel = document.getElementById('updSelectType');
+    const guide = document.getElementById('updActiveGuide');
+    if (!sel || !typeSel || !guide) return;
+    const opt = sel.options[sel.selectedIndex];
+    const activeQty = opt ? parseFloat(opt.dataset.activeQty || '0') : 0;
+    if (typeSel.value === 'out' && activeQty > 0) {
+        guide.innerHTML = '<strong>Perhatian:</strong> Barang ini sedang aktif dipakai. Untuk mengganti unit yang habis/rusak pada pencuci tertentu, gunakan tombol <strong>🔄 Ganti</strong> agar hitungan motor pencuci tsb terekam adil.';
+        guide.style.display = 'block';
+    } else {
+        guide.style.display = 'none';
+    }
+}
+
+function openQuickAssignModal() {
+    const sel = document.getElementById('startUseItemSelect');
+    const wrap = document.getElementById('startUseSelectWrap');
+    wrap.style.display = 'block';
+    sel.required = true;
+    sel.value = '';
+    document.getElementById('startUseId').value = '';
+    document.getElementById('startUseName').textContent = '(Pilih perlengkapan di atas)';
+    document.getElementById('startUseStockLabel').textContent = '-';
+    document.getElementById('startUseQty').value = '1';
+    document.getElementById('startUseDate').value = '';
+    document.getElementById('modeFromStock').disabled = false;
+    document.getElementById('modeAlreadyOpen').checked = true;
+    const holderSel = document.getElementById('startUseHolder');
+    if (holderSel.options.length > 1) holderSel.selectedIndex = 1;
+    new bootstrap.Modal(document.getElementById('modalStartUse')).show();
+}
+
+function onStartUseItemChange() {
+    const sel = document.getElementById('startUseItemSelect');
+    const opt = sel.options[sel.selectedIndex];
+    if (!opt || !opt.value) {
+        document.getElementById('startUseId').value = '';
+        document.getElementById('startUseName').textContent = '-';
+        document.getElementById('startUseStockLabel').textContent = '-';
+        return;
+    }
+    const stock = parseFloat(opt.dataset.stock || '0');
+    document.getElementById('startUseId').value = opt.value;
+    document.getElementById('startUseName').textContent = opt.dataset.name;
+    document.getElementById('startUseStockLabel').textContent = `${stock} ${opt.dataset.unit}`;
+    if (stock <= 0) {
+        document.getElementById('modeFromStock').disabled = true;
+        document.getElementById('modeAlreadyOpen').checked = true;
+    } else {
+        document.getElementById('modeFromStock').disabled = false;
+    }
+}
+
+function openStartUseModal(btn) {
+    const d = btn.dataset;
+    const stock = parseFloat(d.stock || '0');
+    const sel = document.getElementById('startUseItemSelect');
+    document.getElementById('startUseSelectWrap').style.display = 'none';
+    sel.required = false;
+
+    document.getElementById('startUseId').value = d.id;
+    document.getElementById('startUseName').textContent = d.name;
+    document.getElementById('startUseStockLabel').textContent = `${stock} ${d.unit}`;
+    document.getElementById('startUseQty').value = '1';
+    document.getElementById('startUseDate').value = '';
+    if (d.defaultHolder) {
+        document.getElementById('startUseHolder').value = d.defaultHolder;
+    }
+    if (stock <= 0) {
+        document.getElementById('modeFromStock').disabled = true;
+        document.getElementById('modeAlreadyOpen').checked = true;
+    } else {
+        document.getElementById('modeFromStock').disabled = false;
+        document.getElementById('modeFromStock').checked = true;
+    }
+    new bootstrap.Modal(document.getElementById('modalStartUse')).show();
+}
+
+let finishCurrentIsEarly = false;
+function openFinishCycleModal(btn) {
+    const d = btn.dataset;
+    const stock = parseFloat(d.stock || '0');
+    const motors = parseInt(d.motors || '0', 10);
+    const target = parseInt(d.target || '0', 10);
+    const activeQty = parseFloat(d.activeQty || '1');
+    finishCurrentIsEarly = d.isEarly === '1';
+
+    document.getElementById('finishAssignmentId').value = d.assignmentId || '';
+    document.getElementById('finishId').value = d.id;
+    document.getElementById('finishName').textContent = `${d.name} (${activeQty} ${d.unit})`;
+    document.getElementById('finishHolderBadge').textContent = d.holder || 'Outlet (Umum)';
+    document.getElementById('finishStartedInfo').textContent = `Mulai dipakai: ${d.startedLabel} WITA`;
+
+    const reasonSel = document.getElementById('finishReason');
+    const reasonLbl = document.getElementById('finishReasonLabel');
+
+    <% if (isOwnerUser) { %>
+    const motorsInfoEl = document.getElementById('finishMotorsInfo');
+    if (motorsInfoEl) {
+        motorsInfoEl.textContent = target > 0
+            ? `Terpakai: ${motors} / ${target} motor`
+            : `Terpakai: ${motors} motor (Mode Kalibrasi)`;
+    }
+    const earlyAlert = document.getElementById('finishEarlyAlert');
+    const kalibrasiInfo = document.getElementById('finishKalibrasiInfo');
+
+    if (target === 0) {
+        if (earlyAlert) earlyAlert.style.display = 'none';
+        if (kalibrasiInfo) kalibrasiInfo.style.display = 'block';
+        reasonSel.required = false;
+        reasonSel.querySelector('option[value=""]')?.remove();
+        reasonSel.value = 'Habis / Aus Wajar';
+        reasonLbl.textContent = 'Kondisi Saat Selesai (Kalibrasi)';
+    } else if (finishCurrentIsEarly) {
+        if (kalibrasiInfo) kalibrasiInfo.style.display = 'none';
+        if (earlyAlert) earlyAlert.style.display = 'block';
+        const earlyTxt = document.getElementById('finishEarlyText');
+        if (earlyTxt) earlyTxt.textContent =
+            `Baru terpakai ${motors} dari patokan ${target} motor (Selisih ${motors - target} motor, batas min wajar ${d.earlyMin} motor).`;
+        reasonLbl.innerHTML = 'Alasan Penggantian Lebih Awal <span class="text-danger">* (Wajib)</span>';
+        if (!reasonSel.querySelector('option[value=""]')) {
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.textContent = '-- Wajib Pilih Alasan --';
+            reasonSel.insertBefore(emptyOpt, reasonSel.firstChild);
+        }
+        reasonSel.value = '';
+        reasonSel.required = true;
+    } else {
+        if (earlyAlert) earlyAlert.style.display = 'none';
+        if (kalibrasiInfo) kalibrasiInfo.style.display = 'none';
+        reasonSel.required = false;
+        reasonSel.querySelector('option[value=""]')?.remove();
+        reasonSel.value = 'Habis / Aus Wajar';
+        reasonLbl.textContent = 'Alasan Habis / Diganti';
+    }
+    <% } else { %>
+    finishCurrentIsEarly = false;
+    reasonSel.required = false;
+    reasonSel.querySelector('option[value=""]')?.remove();
+    reasonSel.value = 'Habis / Aus Wajar';
+    reasonLbl.textContent = 'Alasan Habis / Diganti';
+    <% } %>
+
+    document.getElementById('finishNotes').value = '';
+    const repCheck = document.getElementById('finishReplaceNow');
+    const repQtyWrap = document.getElementById('finishReplaceQtyWrap');
+    const repQtyInp = document.getElementById('finishReplaceQty');
+    document.getElementById('finishStockNote').textContent = `Sisa stok gudang: ${stock} ${d.unit}`;
+    repQtyInp.value = String(Math.max(1, activeQty));
+
+    if (stock >= 1) {
+        repCheck.disabled = false;
+        repCheck.checked = true;
+        repQtyWrap.style.display = 'flex';
+    } else {
+        repCheck.checked = false;
+        repCheck.disabled = true;
+        repQtyWrap.style.display = 'none';
+    }
+
+    new bootstrap.Modal(document.getElementById('modalFinishCycle')).show();
+}
+
+function validateFinishCycle(form) {
+    <% if (isOwnerUser) { %>
+    const reason = form.reason.value.trim();
+    const notes = form.notes.value.trim();
+    if (finishCurrentIsEarly && !reason) {
+        alert('Peringatan Boros: Wajib memilih alasan penggantian lebih awal.');
+        form.reason.focus();
+        return false;
+    }
+    if (finishCurrentIsEarly && reason === 'Lainnya' && notes.length < 3) {
+        alert('Mohon isi catatan singkat jika memilih alasan "Lainnya".');
+        form.notes.focus();
+        return false;
+    }
+    <% } %>
     return true;
 }
-function validateStokUpdate(form){
-    const qty=parseFloat(String(form.quantity.value).replace(',', '.'));
-    if(isNaN(qty) || qty < 1){ alert('Validasi gagal: Jumlah minimal 1 unit'); form.quantity.focus(); return false; }
-    return confirm('Yakin update stok '+(form.type.value==='in'?'Masuk':'Keluar')+' '+qty+'?');
+
+function openEditItemModal(btn) {
+    const d = btn.dataset;
+    document.getElementById('editId').value = d.id;
+    document.getElementById('editName').value = d.name;
+    document.getElementById('editCategory').value = d.category || 'Peralatan';
+    document.getElementById('editUnit').value = d.unit || 'pcs';
+    document.getElementById('editMinStock').value = d.minStock || '0';
+    const editTargetEl = document.getElementById('editTargetMotors');
+    if (editTargetEl) editTargetEl.value = d.targetMotors || '0';
+    new bootstrap.Modal(document.getElementById('modalEditItem')).show();
+}
+
+function openEditAssignModal(btn) {
+    const d = btn.dataset;
+    document.getElementById('editAssignId').value = d.assignmentId;
+    document.getElementById('editAssignItem').textContent = d.itemName;
+    document.getElementById('editAssignHolder').value = d.holder;
+    document.getElementById('editAssignQty').value = d.qty || '1';
+    document.getElementById('editAssignUnit').textContent = d.unit || 'pcs';
+    document.getElementById('editAssignDate').value = '';
+    document.getElementById('editAssignStartedCurrent').textContent = d.startedLabel
+        ? `Waktu mulai saat ini: ${d.startedLabel} WITA (kosongkan jika tidak diubah)`
+        : '';
+    document.getElementById('editAssignNotes').value = d.notes || '';
+    new bootstrap.Modal(document.getElementById('modalEditAssign')).show();
+}
+
+function submitDeleteAssign() {
+    const assignId = document.getElementById('editAssignId').value;
+    const holder = document.getElementById('editAssignHolder').value;
+    const item = document.getElementById('editAssignItem').textContent;
+    if (!confirm(`Batalkan pegangan "${item}" milik ${holder}? (Tidak akan dihitung sebagai siklus selesai.)`)) return;
+    const ret = confirm('Apakah unitnya dikembalikan ke Stok Gudang? Klik OK untuk kembalikan ke stok gudang, Cancel jika tidak.');
+    document.getElementById('delAssignId').value = assignId;
+    document.getElementById('delAssignReturn').value = ret ? '1' : '0';
+    document.getElementById('formDeleteAssign').submit();
+}
+
+function validateStokAdd(form) {
+    const name = form.name.value.trim();
+    if (name.length < 2) { alert('Validasi gagal: Nama barang min 2 karakter'); form.name.focus(); return false; }
+    const minS = parseFloat(form.min_stock.value);
+    if (isNaN(minS) || minS < 0) { alert('Min stok harus ≥ 0'); return false; }
+    return true;
+}
+
+function validateStokUpdate(form) {
+    const qty = parseFloat(String(form.quantity.value).replace(',', '.'));
+    if (isNaN(qty) || qty < 1) { alert('Validasi gagal: Jumlah minimal 1 unit'); form.quantity.focus(); return false; }
+    return confirm('Yakin update stok ' + (form.type.value === 'in' ? 'Masuk' : 'Keluar') + ' ' + qty + '?');
 }
 </script>

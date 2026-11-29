@@ -82,8 +82,11 @@
         <div class="d-flex align-items-center gap-2">
             <span class="fs-4">💡</span>
             <div class="small">
-                <strong>Aturan Penggajian:</strong> Karyawan off 1x seminggu (hari libur/off tidak dihitung gaji). Total Gaji Bersih = Gaji Kehadiran + Komisi (Cuci / Konten Admin) + Bonus Masuk Full.
-                <br>🎯 <strong>Bonus Masuk Full (Per Akun):</strong> Target periode ini <strong><%= targetWorkingDays %> Hari</strong> (<%= totalCalendarDays %> hari kalender - <%= offDays %> hari off). Hanya dihitung bagi karyawan yang saklar Bonus-nya <strong>Aktif</strong> (bisa dinyalakan/matikan per orang di kolom <strong>Bonus Rajin</strong> di bawah).
+                <strong>Aturan Penggajian:</strong> Karyawan off 1x seminggu (hari libur/off tidak dihitung gaji). Total Gaji Bersih = Gaji Kehadiran + Komisi (Cuci / Konten Admin) + Bonus Masuk Full - Denda Telat.
+                <br>🎯 <strong>Bonus Masuk Full (Per Akun):</strong> Target hari kerja dihitung otomatis sesuai <strong>Hari Off</strong> masing-masing karyawan (atau bawaan <%= targetWorkingDays %> hari kerja jika belum diatur). Hanya dihitung bagi karyawan yang saklar Bonus-nya <strong>Aktif</strong>.
+                <% if (typeof lateRules !== 'undefined' && lateRules && lateRules.lateFineEnabled) { %>
+                <br>⏰ <strong>Denda Keterlambatan:</strong> Jam masuk <strong><%= lateRules.workStartTime %></strong>, batas absen <strong><%= lateRules.lateGraceTime %></strong> (mulai <strong><%= lateRules.lateFineStartDate %></strong>) — denda <strong>Rp <%= Number(lateRules.lateFineAmount || 2000).toLocaleString('id-ID') %> / <%= lateRules.lateFineStepMinutes || 5 %> menit</strong>.
+                <% } %>
             </div>
         </div>
     </div>
@@ -95,7 +98,7 @@
                 <div class="card-body">
                     <div class="text-uppercase small fw-bold opacity-75">Total Gaji Bersih</div>
                     <h3 class="mb-0 mt-1 fw-bold">Rp <%= (grandTotalGajiBersih || 0).toLocaleString('id-ID') %></h3>
-                    <small class="opacity-75">Kehadiran + Komisi + Bonus</small>
+                    <small class="opacity-75">Kehadiran + Komisi + Bonus<% if (typeof grandTotalLateFine !== 'undefined' && grandTotalLateFine > 0) { %> - Telat Rp <%= grandTotalLateFine.toLocaleString('id-ID') %><% } %></small>
                 </div>
             </div>
         </div>
@@ -147,6 +150,7 @@
                             <th class="text-center">Motor / Konten</th>
                             <th class="text-end">Komisi</th>
                             <th class="text-end">Bonus Rajin</th>
+                            <th class="text-end">Denda Telat</th>
                             <th class="text-end">Total Gaji Bersih</th>
                             <th class="text-center">Status</th>
                             <th class="text-center" style="width: 220px;">Aksi</th>
@@ -155,7 +159,7 @@
                     <tbody>
                         <% if (payrollSummary.length === 0) { %>
                             <tr>
-                                <td colspan="11" class="text-center text-muted py-4">
+                                <td colspan="12" class="text-center text-muted py-4">
                                     Belum ada data karyawan. Tambahkan karyawan di menu <a href="/master">Master Karyawan</a>.
                                 </td>
                             </tr>
@@ -170,6 +174,11 @@
                                     <% } else { %>
                                         <span class="badge bg-secondary ms-1" style="font-size: 10px;">Pencuci</span>
                                     <% } %>
+                                    <% if (p.off_day) { %>
+                                        <br><span class="badge bg-light text-primary border border-primary mt-1" style="font-size: 10px;">🏖️ Off: <%= p.off_day %></span>
+                                    <% } else { %>
+                                        <br><small class="text-muted" style="font-size: 10px;">Off: Fleksibel (1x/mgg)</small>
+                                    <% } %>
                                     <% if (p.phone) { %>
                                         <br><small class="text-muted">📱 <%= p.phone %></small>
                                     <% } %>
@@ -178,8 +187,8 @@
                                     <span class="badge bg-success fs-6"><%= p.days_present %> Hari</span>
                                     <% if (p.is_full_attendance) { %>
                                         <br><span class="badge bg-warning text-dark mt-1" style="font-size: 10px;">⭐ Masuk Full</span>
-                                    <% } else if (typeof targetWorkingDays !== 'undefined' && targetWorkingDays) { %>
-                                        <br><small class="text-muted" style="font-size: 11px;"><%= p.days_present %>/<%= targetWorkingDays %> hari target</small>
+                                    <% } else if (p.target_working_days) { %>
+                                        <br><small class="text-muted" style="font-size: 11px;"><%= p.days_present %>/<%= p.target_working_days %> hari target</small>
                                     <% } else { %>
                                         <br><small class="text-muted" style="font-size: 11px;">Absen Masuk</small>
                                     <% } %>
@@ -237,6 +246,14 @@
                                     <% } %>
                                 </td>
                                 <td class="text-end">
+                                    <% if (p.total_late_fine && p.total_late_fine > 0) { %>
+                                        <span class="badge bg-danger">- Rp <%= p.total_late_fine.toLocaleString('id-ID') %></span>
+                                        <br><small class="text-danger" style="font-size:10px;"><%= p.late_count %>x (<%= p.total_late_minutes %> mnt)</small>
+                                    <% } else { %>
+                                        <span class="text-muted">-</span>
+                                    <% } %>
+                                </td>
+                                <td class="text-end">
                                     <span class="badge bg-success fs-6 px-2 py-1">
                                         Rp <%= p.total_gaji.toLocaleString('id-ID') %>
                                     </span>
@@ -285,6 +302,7 @@
                             <td class="text-center text-dark fs-6"><%= grandTotalMotor || 0 %> unit<% if (typeof grandTotalContentCount !== 'undefined' && grandTotalContentCount > 0) { %> <br><small>+<%= grandTotalContentCount %> konten</small><% } %></td>
                             <td class="text-end text-success fs-6">Rp <%= (grandTotalKomisi || 0).toLocaleString('id-ID') %></td>
                             <td class="text-end text-warning fs-6">Rp <%= (grandTotalBonus || 0).toLocaleString('id-ID') %></td>
+                            <td class="text-end text-danger fs-6"><%= (typeof grandTotalLateFine !== 'undefined' && grandTotalLateFine > 0) ? ('-Rp ' + grandTotalLateFine.toLocaleString('id-ID')) : '-' %></td>
                             <td class="text-end text-success fs-5">Rp <%= (grandTotalGajiBersih || 0).toLocaleString('id-ID') %></td>
                             <td colspan="2"></td>
                         </tr>
@@ -294,6 +312,65 @@
             </div>
         </div>
     </div>
+
+    <% if (typeof allLateRows !== 'undefined' && allLateRows.length > 0) { %>
+    <!-- ============================================================== -->
+    <!-- RINCIAN KETERLAMBATAN ABSEN PERIODE INI -->
+    <!-- ============================================================== -->
+    <div class="card shadow-sm mb-4 border-danger">
+        <div class="card-header bg-danger text-white d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <span class="fw-bold">⏰ Log Keterlambatan Absen Masuk (&gt; <%= (typeof lateRules !== 'undefined' && lateRules) ? lateRules.lateGraceTime : '07:35' %> WITA)</span>
+            <span class="badge bg-light text-dark"><%= allLateRows.length %> catatan telat</span>
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive" style="max-height: 240px; overflow-y: auto;">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead class="table-light sticky-top">
+                        <tr>
+                            <th>Tanggal</th>
+                            <th>Karyawan</th>
+                            <th>Jam Masuk</th>
+                            <th>Telat</th>
+                            <th class="text-end">Denda</th>
+                            <th class="text-center">Status</th>
+                            <th class="text-end">Aksi</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <% allLateRows.forEach(lr => { %>
+                        <tr>
+                            <td><small><%= lr.date %></small></td>
+                            <td><strong><%= lr.worker_name %></strong></td>
+                            <td><span class="badge bg-light text-dark"><%= lr.time %></span></td>
+                            <td><small class="text-danger fw-bold"><%= lr.late_minutes %> menit</small></td>
+                            <td class="text-end fw-bold <%= lr.waived ? 'text-muted text-decoration-line-through' : 'text-danger' %>">
+                                Rp <%= Number(lr.raw_fine_amount || 0).toLocaleString('id-ID') %>
+                            </td>
+                            <td class="text-center">
+                                <% if (lr.waived) { %>
+                                    <span class="badge bg-info text-dark">🤝 Bebas Denda</span>
+                                <% } else { %>
+                                    <span class="badge bg-danger">Dikenakan</span>
+                                <% } %>
+                            </td>
+                            <td class="text-end">
+                                <form action="/absen/toggle-fine" method="POST" class="d-inline">
+                                    <input type="hidden" name="id" value="<%= lr.id %>">
+                                    <input type="hidden" name="waived" value="<%= lr.waived ? '0' : '1' %>">
+                                    <input type="hidden" name="redirect_to" value="/komisi?from=<%= encodeURIComponent(from) %>&to=<%= encodeURIComponent(to) %>&tab=payroll">
+                                    <button type="submit" class="btn btn-xs <%= lr.waived ? 'btn-outline-warning text-dark' : 'btn-outline-info text-dark' %> py-0 px-2" style="font-size:11px;">
+                                        <%= lr.waived ? 'Aktifkan Denda' : 'Bebaskan Denda' %>
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                        <% }) %>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <% } %>
 
     <!-- ============================================================== -->
     <!-- INPUT & RINCIAN KOMISI UPLOAD KONTEN ADMIN (RP 10.000 / KONTEN) -->
@@ -526,6 +603,8 @@
                     <input type="hidden" name="total_motor" id="payTotalMotor">
                     <input type="hidden" name="total_content_count" id="payTotalContentCount">
                     <input type="hidden" name="total_commission" id="payTotalCommission">
+                    <input type="hidden" name="late_count" id="payLateCount">
+                    <input type="hidden" name="late_minutes" id="payLateMinutes">
 
                     <div class="alert alert-light border py-2 mb-3">
                         <div class="d-flex justify-content-between mb-1">
@@ -547,13 +626,17 @@
                             <label class="form-label small text-muted mb-1" id="labelKomisiModal">Komisi (<span id="displayMotor">0</span>)</label>
                             <input type="text" id="displayKomisiCuci" class="form-control form-control-sm bg-light fw-bold text-success" readonly>
                         </div>
-                        <div class="col-6">
+                        <div class="col-4">
                             <label class="form-label small text-muted mb-1">Bonus / Lembur (+Rp)</label>
                             <input type="text" name="bonus" id="payBonus" class="form-control form-control-sm rupiah-input" value="0" oninput="hitungTotalGajiModal()">
                         </div>
-                        <div class="col-6">
-                            <label class="form-label small text-muted mb-1">Kasbon / Potongan (-Rp)</label>
+                        <div class="col-4">
+                            <label class="form-label small text-muted mb-1">Kasbon (-Rp)</label>
                             <input type="text" name="kasbon" id="payKasbon" class="form-control form-control-sm rupiah-input" value="0" oninput="hitungTotalGajiModal()">
+                        </div>
+                        <div class="col-4">
+                            <label class="form-label small text-danger fw-bold mb-1">Denda Telat (-Rp)</label>
+                            <input type="text" name="late_fine" id="payLateFine" class="form-control form-control-sm rupiah-input text-danger fw-bold" value="0" oninput="hitungTotalGajiModal()">
                         </div>
                     </div>
 
@@ -676,8 +759,12 @@ function openBayarGajiModal(p, fromDate, toDate) {
 
     currentModalBaseGaji = p.total_daily_salary + p.total_komisi;
     const autoBonus = p.auto_bonus || 0;
+    const lateFine = p.total_late_fine || 0;
+    document.getElementById('payLateCount').value = p.late_count || 0;
+    document.getElementById('payLateMinutes').value = p.total_late_minutes || 0;
     document.getElementById('payBonus').value = autoBonus > 0 ? autoBonus.toLocaleString('id-ID') : '0';
     document.getElementById('payKasbon').value = '0';
+    document.getElementById('payLateFine').value = lateFine > 0 ? lateFine.toLocaleString('id-ID') : '0';
 
     hitungTotalGajiModal();
 
@@ -693,7 +780,8 @@ function hitungTotalGajiModal() {
 
     const bonus = parse(document.getElementById('payBonus').value);
     const kasbon = parse(document.getElementById('payKasbon').value);
-    const totalNet = Math.max(0, currentModalBaseGaji + bonus - kasbon);
+    const lateFine = parse(document.getElementById('payLateFine').value);
+    const totalNet = Math.max(0, currentModalBaseGaji + bonus - kasbon - lateFine);
 
     document.getElementById('displayTotalGajiNet').textContent = 'Rp ' + totalNet.toLocaleString('id-ID');
     document.getElementById('payTotalPaid').value = totalNet;
@@ -711,6 +799,10 @@ function kirimWaGaji(p, fromDate, toDate) {
         ? `🎁 *Bonus Kehadiran Penuh (Rajin):* +Rp ${p.auto_bonus.toLocaleString('id-ID')}\n`
         : ``;
 
+    const lateText = (p.total_late_fine && p.total_late_fine > 0)
+        ? `⏰ *Potongan Denda Telat (${p.late_count}x, ${p.total_late_minutes} mnt):* -Rp ${p.total_late_fine.toLocaleString('id-ID')}\n`
+        : ``;
+
     const text = encodeURIComponent(
         `Halo ${p.name},\n\n` +
         `Berikut rincian Rekap Gaji Anda di *Prime Motowash*:\n` +
@@ -719,6 +811,7 @@ function kirimWaGaji(p, fromDate, toDate) {
         `📌 *Rincian Kehadiran:* ${p.days_present} Hari Masuk × Rp ${p.daily_rate.toLocaleString('id-ID')} = *Rp ${p.total_daily_salary.toLocaleString('id-ID')}*\n` +
         komisiText +
         bonusText +
+        lateText +
         `-----------------------------------------\n` +
         `💰 *TOTAL GAJI BERSIH:* *Rp ${p.total_gaji.toLocaleString('id-ID')}*\n\n` +
         `Terima kasih atas kerja keras Anda! 🙏✨`

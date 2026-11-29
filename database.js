@@ -64,7 +64,8 @@ db.serialize(() => {
         phone TEXT,
         role TEXT DEFAULT 'Pencuci',
         bonus_rajin REAL DEFAULT 150000,
-        bonus_enabled INTEGER DEFAULT 0
+        bonus_enabled INTEGER DEFAULT 0,
+        off_day TEXT DEFAULT ''
     )`);
     db.run(`ALTER TABLE workers ADD COLUMN join_date TEXT`, (err) => {});
     db.run(`ALTER TABLE workers ADD COLUMN daily_salary REAL DEFAULT 0`, (err) => {});
@@ -75,6 +76,8 @@ db.serialize(() => {
     db.run(`UPDATE workers SET bonus_rajin = 150000 WHERE bonus_rajin IS NULL`);
     db.run(`ALTER TABLE workers ADD COLUMN bonus_enabled INTEGER DEFAULT 0`, (err) => {});
     db.run(`UPDATE workers SET bonus_enabled = 0 WHERE bonus_enabled IS NULL`);
+    db.run(`ALTER TABLE workers ADD COLUMN off_day TEXT DEFAULT ''`, (err) => {});
+    db.run(`UPDATE workers SET off_day = '' WHERE off_day IS NULL`);
 
     // 4. Sales table
     db.run(`CREATE TABLE IF NOT EXISTS sales (
@@ -136,16 +139,20 @@ db.serialize(() => {
         admin_name TEXT
     )`);
 
-    // 6. Inventory table (tambah min_stock)
+    // 6. Inventory table (stok gudang + target pemakaian per motor + pelacakan unit aktif)
     db.run(`CREATE TABLE IF NOT EXISTS inventory (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT UNIQUE,
         unit TEXT,
         stock REAL DEFAULT 0,
-        min_stock REAL DEFAULT 5
+        min_stock REAL DEFAULT 5,
+        category TEXT DEFAULT 'Bahan Habis Pakai',
+        target_motors INTEGER DEFAULT 0,
+        active_qty REAL DEFAULT 0,
+        active_started_at DATETIME
     )`);
 
-    // 6b. Stock History (mutasi masuk/keluar)
+    // 6b. Stock History (mutasi masuk/keluar + alasan & posisi motor saat mutasi)
     db.run(`CREATE TABLE IF NOT EXISTS stock_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         inventory_id INTEGER,
@@ -156,8 +163,46 @@ db.serialize(() => {
         stock_after REAL,
         admin_name TEXT,
         date DATETIME DEFAULT CURRENT_TIMESTAMP,
+        reason TEXT,
+        motors_at_event INTEGER,
+        holder_name TEXT,
         FOREIGN KEY(inventory_id) REFERENCES inventory(id) ON DELETE SET NULL
     )`);
+
+    // 6b2. Pegangan Alat Aktif Per Pencuci / Outlet (Mendukung pembagian Andika vs Asai vs Outlet)
+    db.run(`CREATE TABLE IF NOT EXISTS inventory_active_assignments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        inventory_id INTEGER NOT NULL,
+        holder_name TEXT NOT NULL DEFAULT 'Outlet (Umum)',
+        quantity REAL DEFAULT 1,
+        started_at DATETIME NOT NULL,
+        notes TEXT,
+        assigned_by TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(inventory_id) REFERENCES inventory(id) ON DELETE CASCADE
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_active_assign_inv ON inventory_active_assignments(inventory_id, holder_name)`);
+
+    // 6c. Riwayat Siklus Pemakaian Perlengkapan/Peralatan vs Jumlah Motor (Kalibrasi & Deteksi Boros)
+    db.run(`CREATE TABLE IF NOT EXISTS inventory_usage_cycles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        inventory_id INTEGER NOT NULL,
+        item_name TEXT,
+        holder_name TEXT DEFAULT 'Outlet (Umum)',
+        quantity REAL DEFAULT 1,
+        started_at DATETIME NOT NULL,
+        ended_at DATETIME NOT NULL,
+        motors_used INTEGER DEFAULT 0,
+        motors_per_unit REAL DEFAULT 0,
+        target_expected INTEGER DEFAULT 0,
+        status TEXT,
+        reason TEXT,
+        notes TEXT,
+        recorded_by TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(inventory_id) REFERENCES inventory(id) ON DELETE CASCADE
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_usage_cycles_inv ON inventory_usage_cycles(inventory_id, ended_at)`);
 
     // 7. Journals (Accounting) table — immutable (hardening 7.4)
     db.run(`CREATE TABLE IF NOT EXISTS journals (
@@ -178,7 +223,7 @@ db.serialize(() => {
         name TEXT UNIQUE
     )`);
 
-    // 9. Attendance (Absen) table — foto + lokasi + jam
+    // 9. Attendance (Absen) table — foto + lokasi + jam + status bebas denda telat
     db.run(`CREATE TABLE IF NOT EXISTS attendance (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,
@@ -192,9 +237,13 @@ db.serialize(() => {
         latitude REAL,
         longitude REAL,
         address TEXT,
+        late_fine_waived INTEGER DEFAULT 0,
+        late_fine_note TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
     db.run(`ALTER TABLE attendance ADD COLUMN worker_name TEXT`, (err) => {});
+    db.run(`ALTER TABLE attendance ADD COLUMN late_fine_waived INTEGER DEFAULT 0`, (err) => {});
+    db.run(`ALTER TABLE attendance ADD COLUMN late_fine_note TEXT`, (err) => {});
 
     // 10. Akun Kas/Bank/QRIS (Owner kelola)
     db.run(`CREATE TABLE IF NOT EXISTS accounts (
@@ -224,6 +273,12 @@ db.serialize(() => {
             ['full_attendance_bonus', '150000'],
             ['full_attendance_bonus_enabled', '0'],
             ['admin_content_commission', '10000'],
+            ['late_fine_enabled', '1'],
+            ['late_fine_start_date', '2026-12-01'],
+            ['work_start_time', '07:30'],
+            ['late_grace_time', '07:35'],
+            ['late_fine_step_minutes', '5'],
+            ['late_fine_amount', '2000'],
             ['outlet_latitude', '-5.149285'],
             ['outlet_longitude', '119.429529'],
             ['outlet_radius_meters', '100'],
@@ -242,12 +297,32 @@ db.serialize(() => {
             // ignore
         }
     });
-    // Migration: min_stock inventory
-    db.run(`ALTER TABLE inventory ADD COLUMN min_stock REAL DEFAULT 5`, (err) => {
-        if (err && !err.message.includes('duplicate column')) {
-            // ignore
-        }
+    // Migration: kolom stok & batas pemakaian per motor
+    db.run(`ALTER TABLE inventory ADD COLUMN min_stock REAL DEFAULT 5`, (err) => {});
+    db.run(`ALTER TABLE inventory ADD COLUMN category TEXT DEFAULT 'Bahan Habis Pakai'`, (err) => {
+        db.run(`UPDATE inventory SET category = 'Bahan Habis Pakai' WHERE category IS NULL OR category = ''`);
     });
+    db.run(`ALTER TABLE inventory ADD COLUMN target_motors INTEGER DEFAULT 0`, (err) => {
+        db.run(`UPDATE inventory SET target_motors = 0 WHERE target_motors IS NULL`);
+    });
+    db.run(`ALTER TABLE inventory ADD COLUMN active_qty REAL DEFAULT 0`, (err) => {
+        db.run(`UPDATE inventory SET active_qty = 0 WHERE active_qty IS NULL`);
+    });
+    db.run(`ALTER TABLE inventory ADD COLUMN active_started_at DATETIME`, (err) => {});
+    db.run(`ALTER TABLE stock_history ADD COLUMN reason TEXT`, (err) => {});
+    db.run(`ALTER TABLE stock_history ADD COLUMN motors_at_event INTEGER`, (err) => {});
+    db.run(`ALTER TABLE stock_history ADD COLUMN holder_name TEXT`, (err) => {});
+    db.run(`ALTER TABLE inventory_usage_cycles ADD COLUMN holder_name TEXT DEFAULT 'Outlet (Umum)'`, (err) => {
+        db.run(`UPDATE inventory_usage_cycles SET holder_name = 'Outlet (Umum)' WHERE holder_name IS NULL OR holder_name = ''`);
+    });
+    // Backfill active_qty lama ke inventory_active_assignments jika belum dimigrasi
+    db.run(`
+        INSERT INTO inventory_active_assignments (inventory_id, holder_name, quantity, started_at, assigned_by)
+        SELECT id, 'Outlet (Umum)', active_qty, active_started_at, 'migrasi'
+        FROM inventory
+        WHERE active_qty > 0 AND active_started_at IS NOT NULL
+          AND id NOT IN (SELECT DISTINCT inventory_id FROM inventory_active_assignments)
+    `);
     // Migration: tambah kolom category & isActive jika DB lama (ignore error jika sudah ada)
     db.run(`ALTER TABLE services ADD COLUMN category TEXT DEFAULT 'Motor Kecil'`, (err) => {
         if (err && !err.message.includes('duplicate column')) {
@@ -284,6 +359,9 @@ db.serialize(() => {
         total_commission REAL DEFAULT 0,
         bonus REAL DEFAULT 0,
         kasbon REAL DEFAULT 0,
+        late_count INTEGER DEFAULT 0,
+        late_minutes INTEGER DEFAULT 0,
+        late_fine REAL DEFAULT 0,
         total_paid REAL DEFAULT 0,
         status TEXT DEFAULT 'paid',
         paid_at DATETIME,
@@ -293,6 +371,9 @@ db.serialize(() => {
         notes TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
+    db.run(`ALTER TABLE payroll_records ADD COLUMN late_count INTEGER DEFAULT 0`, (err) => {});
+    db.run(`ALTER TABLE payroll_records ADD COLUMN late_minutes INTEGER DEFAULT 0`, (err) => {});
+    db.run(`ALTER TABLE payroll_records ADD COLUMN late_fine REAL DEFAULT 0`, (err) => {});
 
     // 13. Rincian Komisi Pencuci Per Motor / Layanan (Mendukung Multi-Worker dalam 1 Nota)
     db.run(`CREATE TABLE IF NOT EXISTS sale_commissions (

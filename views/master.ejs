@@ -11,8 +11,8 @@
 
 <div class="row">
     <!-- KELOLA KARYAWAN -->
-    <div class="col-md-4">
-        <div class="card shadow-sm mb-4">
+    <div class="col-12 mb-4">
+        <div class="card shadow-sm">
             <div class="card-header bg-success text-white d-flex justify-content-between align-items-center">
                 <span>Karyawan & Staf (Pencuci & Admin)</span>
                 <span class="badge bg-light text-dark"><%= workers.length %> orang</span>
@@ -21,22 +21,35 @@
                 <form action="/master/workers/add" method="POST" class="mb-4" onsubmit="return validateRupiahForm(this)">
                     <label class="form-label fw-bold">Tambah Karyawan / Admin Baru</label>
                     <div class="row g-2 mb-2">
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-3 col-12">
                             <label class="form-label small text-muted mb-1">Nama Karyawan / Admin <span class="text-danger">*</span></label>
                             <input type="text" name="name" class="form-control form-control-sm" placeholder="Nama..." required minlength="2" maxlength="50">
                         </div>
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-3 col-6">
                             <label class="form-label small text-muted mb-1">Posisi / Jabatan</label>
                             <select name="role" class="form-select form-select-sm">
                                 <option value="Pencuci" selected>Pencuci Motor</option>
                                 <option value="Admin">Admin / Kasir</option>
                             </select>
                         </div>
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-3 col-6">
                             <label class="form-label small text-muted mb-1">Tanggal Masuk</label>
                             <input type="date" name="join_date" class="form-control form-control-sm" title="Tanggal Masuk" value="<%= new Date().toISOString().slice(0,10) %>">
                         </div>
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-3 col-6">
+                            <label class="form-label small text-muted mb-1">🏖️ Hari Off Mingguan</label>
+                            <select name="off_day" class="form-select form-select-sm">
+                                <option value="">Fleksibel (1x/minggu)</option>
+                                <option value="Senin">Senin</option>
+                                <option value="Selasa">Selasa</option>
+                                <option value="Rabu">Rabu</option>
+                                <option value="Kamis">Kamis</option>
+                                <option value="Jumat">Jumat</option>
+                                <option value="Sabtu">Sabtu</option>
+                                <option value="Minggu">Minggu</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4 col-6">
                             <label class="form-label small text-muted mb-1">Tarif Gaji Pokok Harian (Rp)</label>
                             <div class="input-group input-group-sm">
                                 <span class="input-group-text bg-light fw-bold">Rp</span>
@@ -44,15 +57,15 @@
                             </div>
                             <small class="text-muted" style="font-size: 11px;">Gaji pokok per hari kehadiran (absen masuk).</small>
                         </div>
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-4 col-6">
                             <label class="form-label small text-muted mb-1">🎁 Bonus Kerajinan / Masuk Full (Rp)</label>
                             <div class="input-group input-group-sm">
                                 <span class="input-group-text bg-warning bg-opacity-25 fw-bold">Rp</span>
                                 <input type="text" name="bonus_rajin" class="form-control rupiah-input" value="<%= (typeof fullAttendanceBonus !== 'undefined') ? fullAttendanceBonus.toLocaleString('id-ID') : '150.000' %>" placeholder="150.000">
                             </div>
-                            <small class="text-muted" style="font-size: 11px;">Bonus otomatis jika masuk memenuhi target (luar off mingguan).</small>
+                            <small class="text-muted" style="font-size: 11px;">Bonus otomatis jika masuk memenuhi target (luar hari off).</small>
                         </div>
-                        <div class="col-md-6 col-12">
+                        <div class="col-md-4 col-6">
                             <label class="form-label small text-muted mb-1">No WhatsApp (Opsional)</label>
                             <input type="text" name="phone" class="form-control form-control-sm" placeholder="08xxxxxxxxxx">
                             <small class="text-muted" style="font-size: 11px;">Untuk kirim rincian slip gaji via WA.</small>
@@ -66,11 +79,11 @@
                         </div>
                     </div>
                     <button class="btn btn-success btn-sm w-100" type="submit">+ Tambah Karyawan / Admin</button>
-                    <small class="text-muted d-block mt-1">Owner dapat menentukan sendiri tarif gaji harian tiap karyawan & staf admin.</small>
+                    <small class="text-muted d-block mt-1">Owner dapat menentukan sendiri hari off mingguan dan tarif gaji harian tiap karyawan &amp; staf admin.</small>
                 </form>
                 <hr>
                 <h6>Daftar Karyawan & Staf</h6>
-                <div class="table-responsive" style="max-height:300px; overflow-y:auto;">
+                <div class="table-responsive" style="max-height:360px; overflow-y:auto;">
                     <table class="table table-sm table-hover mb-0 align-middle">
                         <thead class="table-light sticky-top">
                             <tr>
@@ -78,6 +91,7 @@
                                 <th>Nama</th>
                                 <th>Posisi</th>
                                 <th>Tgl Masuk</th>
+                                <th>🏖️ Hari Off</th>
                                 <th class="text-end">Tarif Harian</th>
                                 <th class="text-end">Bonus Rajin</th>
                                 <th>No WA</th>
@@ -86,7 +100,7 @@
                         </thead>
                         <tbody>
                             <% if (workers.length === 0) { %>
-                                <tr><td colspan="8" class="text-center text-muted">Belum ada karyawan/staf.</td></tr>
+                                <tr><td colspan="9" class="text-center text-muted">Belum ada karyawan/staf.</td></tr>
                             <% } %>
                             <% workers.forEach((w, i) => { %>
                             <tr>
@@ -100,6 +114,17 @@
                                     <% } %>
                                 </td>
                                 <td><small class="badge bg-light text-dark border"><%= w.join_date || '-' %></small></td>
+                                <td>
+                                    <form action="/master/workers/set-off-day" method="POST" class="d-inline">
+                                        <input type="hidden" name="id" value="<%= w.id %>">
+                                        <select name="off_day" class="form-select form-select-sm py-0 px-1 <%= w.off_day ? 'border-primary text-primary fw-bold' : '' %>" style="min-width: 120px; font-size: 12px;" onchange="this.form.submit()" title="Pilih Hari Off <%= w.name %>">
+                                            <option value="" <%= !w.off_day ? 'selected' : '' %>>Fleksibel (1x/mgg)</option>
+                                            <% ['Senin','Selasa','Rabu','Kamis','Jumat','Sabtu','Minggu'].forEach(hari => { %>
+                                                <option value="<%= hari %>" <%= w.off_day === hari ? 'selected' : '' %>>🏖️ <%= hari %></option>
+                                            <% }) %>
+                                        </select>
+                                    </form>
+                                </td>
                                 <td class="text-end fw-bold text-success">
                                     Rp <%= (w.daily_salary || 0).toLocaleString('id-ID') %>
                                 </td>
@@ -135,7 +160,7 @@
     </div>
 
     <!-- KATEGORI PENGELUARAN -->
-    <div class="col-md-4">
+    <div class="col-md-6">
         <div class="card shadow-sm mb-4">
             <div class="card-header bg-warning text-dark d-flex justify-content-between align-items-center">
                 <span>Kategori Pengeluaran</span>
@@ -182,7 +207,7 @@
     </div>
 
     <!-- INFO VALIDASI -->
-    <div class="col-md-4">
+    <div class="col-md-6">
         <div class="card shadow-sm">
             <div class="card-header bg-secondary text-white">Ringkasan</div>
             <div class="card-body small">
@@ -437,19 +462,19 @@ function openRoleModal(id, username, currentRole) {
     </div>
 </div>
 
-<!-- PENGATURAN DEFAULT BONUS MASUK FULL & KOMISI KONTEN -->
+<!-- PENGATURAN DEFAULT BONUS MASUK FULL, KOMISI KONTEN & DENDA KETERLAMBATAN -->
 <div class="card shadow-sm mb-4 border-warning">
     <div class="card-header bg-warning text-dark d-flex justify-content-between align-items-center">
-        <span class="fw-bold">🎁 Pengaturan Tarif Default Bonus Masuk Full &amp; Komisi Konten</span>
-        <span class="badge bg-dark text-white">Aktif/Nonaktif Diatur Per Akun Karyawan</span>
+        <span class="fw-bold">🎁 Pengaturan Gaji, Bonus Masuk Full, Komisi Konten &amp; Denda Keterlambatan</span>
+        <span class="badge bg-dark text-white">Payroll &amp; Disiplin</span>
     </div>
     <div class="card-body">
         <form action="/master/settings/payroll" method="POST" onsubmit="return validateRupiahForm(this)">
             <div class="alert alert-light border py-2 mb-3 small">
                 💡 <strong>Catatan:</strong> Aktif/nonaktifnya Bonus Masuk Full kini diatur <strong>per karyawan (per akun)</strong> lewat tombol status di tabel Karyawan di atas atau langsung di menu <strong>Gaji &amp; Komisi</strong>.
             </div>
-            <div class="row align-items-end g-3">
-                <div class="col-md-4 col-12">
+            <div class="row align-items-end g-3 mb-3">
+                <div class="col-md-6 col-12">
                     <label class="form-label small fw-bold mb-1">Nominal Bonus Masuk Full Default (Rp)</label>
                     <div class="input-group input-group-sm">
                         <span class="input-group-text bg-light fw-bold">Rp</span>
@@ -457,7 +482,7 @@ function openRoleModal(id, username, currentRole) {
                     </div>
                     <small class="text-muted" style="font-size: 11px;">Tarif bawaan untuk karyawan baru (off 1x/minggu).</small>
                 </div>
-                <div class="col-md-4 col-12">
+                <div class="col-md-6 col-12">
                     <label class="form-label small fw-bold mb-1">🎬 Komisi Upload Konten Admin (Rp / Konten)</label>
                     <div class="input-group input-group-sm">
                         <span class="input-group-text bg-light fw-bold">Rp</span>
@@ -465,10 +490,47 @@ function openRoleModal(id, username, currentRole) {
                     </div>
                     <small class="text-muted" style="font-size: 11px;">Tarif default saat Owner menginput konten Admin di Gaji & Komisi.</small>
                 </div>
-                <div class="col-md-4 col-12">
-                    <button type="submit" class="btn btn-warning fw-bold w-100 py-2">💾 Simpan Pengaturan Gaji & Bonus</button>
-                </div>
             </div>
+
+            <div class="p-3 bg-light border rounded mb-3">
+                <div class="d-flex flex-wrap justify-content-between align-items-center mb-2 gap-2">
+                    <strong class="small text-dark">⏰ Pengaturan Denda Keterlambatan Absen Masuk</strong>
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" name="late_fine_enabled" value="1" id="checkLateFineEnabled" <%= (typeof lateFineEnabled === 'undefined' || lateFineEnabled) ? 'checked' : '' %>>
+                        <label class="form-check-label small fw-bold" for="checkLateFineEnabled">Aktifkan Denda Telat</label>
+                    </div>
+                </div>
+                <div class="row g-2 align-items-end">
+                    <div class="col-md-3 col-6">
+                        <label class="form-label small fw-bold mb-1">Mulai Berlaku Tgl</label>
+                        <input type="date" name="late_fine_start_date" class="form-control form-control-sm" value="<%= (typeof lateFineStartDate !== 'undefined' && lateFineStartDate) ? lateFineStartDate : '2026-12-01' %>" required>
+                    </div>
+                    <div class="col-md-2 col-6">
+                        <label class="form-label small fw-bold mb-1">Jam Masuk</label>
+                        <input type="time" name="work_start_time" class="form-control form-control-sm" value="<%= (typeof workStartTime !== 'undefined' && workStartTime) ? workStartTime : '07:30' %>" required>
+                    </div>
+                    <div class="col-md-2 col-6">
+                        <label class="form-label small fw-bold mb-1">Batas Terlambat</label>
+                        <input type="time" name="late_grace_time" class="form-control form-control-sm" value="<%= (typeof lateGraceTime !== 'undefined' && lateGraceTime) ? lateGraceTime : '07:35' %>" required>
+                    </div>
+                    <div class="col-md-3 col-6">
+                        <label class="form-label small fw-bold mb-1">Denda per Kelipatan (Rp)</label>
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text bg-white">Rp</span>
+                            <input type="text" name="late_fine_amount" class="form-control rupiah" data-allow-zero="true" value="<%= (typeof lateFineAmount !== 'undefined') ? Number(lateFineAmount).toLocaleString('id-ID') : '2.000' %>" required>
+                        </div>
+                    </div>
+                    <div class="col-md-2 col-12">
+                        <label class="form-label small fw-bold mb-1">Tiap (Menit)</label>
+                        <input type="number" name="late_fine_step_minutes" class="form-control form-control-sm" min="1" max="60" value="<%= (typeof lateFineStepMinutes !== 'undefined') ? lateFineStepMinutes : 5 %>" required>
+                    </div>
+                </div>
+                <small class="text-muted d-block mt-2" style="font-size: 11px;">
+                    Aturan: Absen masuk di atas batas terlambat (mulai tanggal berlaku) dikenakan denda sesuai kelipatan menit (pembulatan ke atas, misal telat 1–5 menit = 1x denda, 6–10 menit = 2x denda) dan otomatis dipotong di Gaji &amp; Slip Gaji.
+                </small>
+            </div>
+
+            <button type="submit" class="btn btn-warning fw-bold w-100 py-2">💾 Simpan Pengaturan Gaji, Bonus &amp; Denda Telat</button>
         </form>
     </div>
 </div>
@@ -831,9 +893,24 @@ async function testTelegram() {
                             <option value="Admin">Admin / Kasir</option>
                         </select>
                     </div>
-                    <div class="mb-3">
-                        <label class="form-label fw-bold">Tanggal Masuk</label>
-                        <input type="date" name="join_date" id="editWorkerJoinDate" class="form-control">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6">
+                            <label class="form-label fw-bold">Tanggal Masuk</label>
+                            <input type="date" name="join_date" id="editWorkerJoinDate" class="form-control">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label fw-bold">🏖️ Hari Off Mingguan</label>
+                            <select name="off_day" id="editWorkerOffDay" class="form-select">
+                                <option value="">Fleksibel (1x/minggu)</option>
+                                <option value="Senin">Senin</option>
+                                <option value="Selasa">Selasa</option>
+                                <option value="Rabu">Rabu</option>
+                                <option value="Kamis">Kamis</option>
+                                <option value="Jumat">Jumat</option>
+                                <option value="Sabtu">Sabtu</option>
+                                <option value="Minggu">Minggu</option>
+                            </select>
+                        </div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label fw-bold">Tarif Gaji Pokok Harian (Rp)</label>
@@ -876,6 +953,7 @@ function openEditWorkerModal(worker) {
     document.getElementById('editWorkerName').value = worker.name || '';
     document.getElementById('editWorkerRole').value = worker.role || 'Pencuci';
     document.getElementById('editWorkerJoinDate').value = worker.join_date || '';
+    document.getElementById('editWorkerOffDay').value = worker.off_day || '';
     document.getElementById('editWorkerDailySalary').value = (worker.daily_salary || 0).toLocaleString('id-ID');
     const defaultBonus = <%= (typeof fullAttendanceBonus !== 'undefined') ? fullAttendanceBonus : 150000 %>;
     const workerBonus = (worker.bonus_rajin !== undefined && worker.bonus_rajin !== null && !isNaN(worker.bonus_rajin)) ? worker.bonus_rajin : defaultBonus;

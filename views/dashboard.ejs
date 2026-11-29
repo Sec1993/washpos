@@ -102,6 +102,31 @@
 </div>
 <% } %>
 
+<% if (typeof inventoryWatch !== 'undefined' && (inventoryWatch.borosCycles.length > 0 || inventoryWatch.nearLimit.length > 0)) { %>
+<div class="alert <%= inventoryWatch.borosCycles.length > 0 ? 'alert-warning border-danger' : 'alert-warning' %> d-flex align-items-start mb-4" role="alert">
+    <div class="me-3 fs-3">🧽</div>
+    <div class="w-100">
+        <strong>Pantauan Pemakaian Perlengkapan vs Motor:</strong>
+        <ul class="mb-1 mt-1 small">
+            <% inventoryWatch.borosCycles.forEach(c => { %>
+                <li class="text-danger">
+                    🔴 <strong><%= c.item_name %></strong> <span class="badge bg-secondary"><%= c.holder_name || 'Outlet (Umum)' %></span> diganti terlalu cepat: baru <strong><%= c.motors_used %> / <%= c.target_expected %> motor</strong>
+                    (Alasan: <%= c.reason || '-' %><%= c.notes ? ' — ' + c.notes : '' %>) — <small><%= formatWitaDate(c.ended_at) %></small>
+                </li>
+            <% }) %>
+            <% inventoryWatch.nearLimit.forEach(a => { %>
+                <li>
+                    <%= a.usageStatus === 'melewati' ? '✨' : '🟡' %>
+                    <strong><%= a.item_name %></strong> <span class="badge bg-dark"><%= a.holder_name %></span> sudah terpakai <strong><%= a.currentMotors %> / <%= a.effectiveTarget %> motor</strong>
+                    (<%= a.usagePercent %>%) — <%= a.usageStatus === 'melewati' ? 'melewati target, wajar diganti kapan saja' : 'mendekati batas ganti' %>
+                </li>
+            <% }) %>
+        </ul>
+        <a href="/inventory" class="alert-link small fw-bold">Buka Monitoring Perlengkapan &rarr;</a>
+    </div>
+</div>
+<% } %>
+
 <!-- ========================================== -->
 <!-- SUITE ANALITIK & GRAFIK TREN PENJUALAN -->
 <!-- ========================================== -->

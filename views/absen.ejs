@@ -12,6 +12,33 @@
                     const hasMasuk = todayRows.some(r=>r.type==='masuk');
                     const hasKeluar = todayRows.some(r=>r.type==='keluar');
                 %>
+                <% if (typeof lateNotice !== 'undefined' && lateNotice && lateNotice.fine > 0) { %>
+                <div class="alert alert-danger py-2 mb-2">
+                    <strong>⏰ Terlambat <%= lateNotice.minutes %> Menit (Masuk jam <%= lateNotice.time %>)!</strong><br>
+                    <small>Melewati batas absen <%= (typeof lateRules !== 'undefined' && lateRules.lateGraceTime) ? lateRules.lateGraceTime : '07:35' %> WITA. Denda keterlambatan tercatat: <strong>Rp <%= lateNotice.fine.toLocaleString('id-ID') %></strong> (akan dipotong di slip gaji kecuali dibebaskan Owner).</small>
+                </div>
+                <% } %>
+                <% if (typeof lateRules !== 'undefined' && lateRules && lateRules.lateFineEnabled) { %>
+                <div class="alert alert-light border py-2 mb-2 small">
+                    <strong>⏰ Aturan Masuk:</strong> Jam masuk <strong><%= lateRules.workStartTime %></strong>, paling lambat absen <strong><%= lateRules.lateGraceTime %> WITA</strong>.
+                    Telat dari jam tersebut dikenakan denda <strong>Rp <%= Number(lateRules.lateFineAmount || 2000).toLocaleString('id-ID') %> / <%= lateRules.lateFineStepMinutes || 5 %> menit</strong>
+                    <% if (today < lateRules.lateFineStartDate) { %>
+                        <span class="badge bg-secondary ms-1">Mulai berlaku <%= lateRules.lateFineStartDate %></span>
+                    <% } else { %>
+                        <span class="badge bg-danger ms-1">Aktif</span>
+                    <% } %>
+                    <div id="liveLatePreview" class="text-danger fw-bold mt-1" style="display:none"></div>
+                </div>
+                <% } %>
+                <% if (typeof lockedWorkerOffDay !== 'undefined' && lockedWorkerOffDay) { %>
+                <div class="alert <%= (typeof todayWeekday !== 'undefined' && todayWeekday === lockedWorkerOffDay) ? 'alert-info border-primary' : 'alert-light border' %> py-2 mb-2 small">
+                    🏖️ <strong>Jadwal Hari Off Anda:</strong> Setiap hari <strong><%= lockedWorkerOffDay %></strong>
+                    <% if (typeof todayWeekday !== 'undefined' && todayWeekday === lockedWorkerOffDay) { %>
+                        <span class="badge bg-primary ms-1">Hari Ini Jadwal Off Anda</span>
+                        <div class="text-muted mt-1">Jika Anda tetap masuk hari ini (lembur/ganti shift), absen masuk bebas dari denda keterlambatan.</div>
+                    <% } %>
+                </div>
+                <% } %>
                 <div class="alert <%= hasMasuk && hasKeluar ? 'alert-success' : hasMasuk ? 'alert-warning' : 'alert-info' %> py-2">
                     <% if (!hasMasuk) { %>Belum absen masuk hari ini.<% } else if (hasMasuk && !hasKeluar) { %>Sudah masuk jam <%= todayRows.find(r=>r.type==='masuk').time %>. Silakan absen keluar nanti.<% } else { %>Sudah lengkap masuk & keluar hari ini.<% } %>
                 </div>
@@ -98,7 +125,21 @@
                             <% if (recent.length===0) { %><tr><td colspan="5" class="text-center text-muted py-3">Belum ada absen hari ini.</td></tr><% } %>
                             <% recent.forEach(r=>{ %>
                             <tr>
-                                <td><span class="badge bg-light text-dark"><%= r.time %></span><br><small class="text-muted"><%= r.date %></small></td>
+                                <td>
+                                    <span class="badge bg-light text-dark"><%= r.time %></span><br>
+                                    <small class="text-muted"><%= r.date %></small>
+                                    <% if (r.type === 'masuk' && r.lateInfo) { %>
+                                        <% if (r.lateInfo.isScheduledOffDay) { %>
+                                            <br><span class="badge bg-primary" style="font-size:10px;">🏖️ Masuk Hari Off</span>
+                                        <% } else if (!r.lateInfo.onTime && r.lateInfo.waived) { %>
+                                            <br><span class="badge bg-info text-dark" style="font-size:10px;">🤝 Bebas Denda</span>
+                                        <% } else if (!r.lateInfo.onTime) { %>
+                                            <br><span class="badge bg-danger" style="font-size:10px;">⏰ Telat <%= r.lateInfo.lateMinutes %>m (-Rp <%= r.lateInfo.fineAmount.toLocaleString('id-ID') %>)</span>
+                                        <% } else if (r.lateInfo.applicable) { %>
+                                            <br><span class="badge bg-success" style="font-size:10px;">✅ Tepat Waktu</span>
+                                        <% } %>
+                                    <% } %>
+                                </td>
                                 <td><strong><%= r.worker_name || r.username %></strong><% if (r.worker_name && r.worker_name !== r.username) { %><br><small class="text-muted"><%= r.username %></small><% } %></td>
                                 <td><span class="badge <%= r.type==='masuk'?'bg-success':'bg-danger' %>"><%= r.type %></span></td>
                                 <td><% if(r.photo){ %><a href="<%= r.photo %>" target="_blank"><img src="<%= r.photo %>" style="width:60px; height:60px; object-fit:cover; border-radius:6px; border:1px solid #ddd;"></a><% } else { %>-<% } %></td>
@@ -106,6 +147,16 @@
                                     <small><%= r.address || (r.latitude + ', ' + r.longitude) %></small><br>
                                     <div class="d-flex gap-1 mt-1 flex-wrap">
                                         <a href="https://www.google.com/maps?q=<%= r.latitude %>,<%= r.longitude %>" target="_blank" class="btn btn-sm btn-outline-primary py-0">Maps</a>
+                                        <% if (user && user.role === 'owner' && r.type === 'masuk' && r.lateInfo && !r.lateInfo.onTime) { %>
+                                            <form action="/absen/toggle-fine" method="POST" class="d-inline">
+                                                <input type="hidden" name="id" value="<%= r.id %>">
+                                                <input type="hidden" name="waived" value="<%= r.lateInfo.waived ? '0' : '1' %>">
+                                                <input type="hidden" name="redirect_to" value="/absen">
+                                                <button type="submit" class="btn btn-sm <%= r.lateInfo.waived ? 'btn-outline-warning text-dark' : 'btn-outline-info text-dark' %> py-0">
+                                                    <%= r.lateInfo.waived ? 'Aktifkan Denda' : 'Bebaskan Denda' %>
+                                                </button>
+                                            </form>
+                                        <% } %>
                                         <% if (user && user.role === 'owner') { %>
                                             <form action="/absen/hapus" method="POST" class="d-inline" onsubmit="return confirm('Hapus data absen <%= r.worker_name || r.username %> (<%= r.type %> <%= r.time %>)?')">
                                                 <input type="hidden" name="id" value="<%= r.id %>">
@@ -185,16 +236,22 @@
         <div class="row g-2 mb-2">
           <div class="col-6" id="wrapManualIn">
             <label class="form-label small fw-bold mb-1">Jam Masuk</label>
-            <input type="time" name="time_in" value="08:00" class="form-control form-control-sm">
+            <input type="time" name="time_in" value="07:30" class="form-control form-control-sm">
           </div>
           <div class="col-6" id="wrapManualOut">
             <label class="form-label small fw-bold mb-1">Jam Keluar</label>
             <input type="time" name="time_out" value="18:00" class="form-control form-control-sm">
           </div>
         </div>
-        <div class="mb-1">
+        <div class="mb-2">
           <label class="form-label small fw-bold mb-1">Catatan (Opsional)</label>
           <input type="text" name="note" class="form-control form-control-sm" maxlength="80" placeholder="Contoh: Koreksi kerja mulai tgl 23">
+        </div>
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" name="waive_fine" value="1" id="checkManualWaive">
+          <label class="form-check-label small" for="checkManualWaive">
+            Bebaskan denda terlambat untuk absen susulan ini (izin / dispensasi)
+          </label>
         </div>
       </div>
       <div class="modal-footer py-2">
@@ -240,13 +297,39 @@ let streamAbsen=null;
 
 function updateJam(){
     const now=new Date();
-    const jam=now.toLocaleString('id-ID', {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    const jam=now.toLocaleString('id-ID', {hour:'2-digit', minute:'2-digit', second:'2-digit', timeZone:'Asia/Makassar'});
     const el=document.getElementById('jamLive');
     const inp=document.getElementById('jamInput');
     const preview=document.getElementById('jamOverlayPreview');
     if(el) el.textContent=jam;
     if(inp) inp.value=jam;
     if(preview) preview.textContent=jam;
+
+    const latePrev = document.getElementById('liveLatePreview');
+    if (latePrev) {
+        const hasMasukToday = <%= hasMasuk ? 'true' : 'false' %>;
+        const ruleEnabled = <%= (typeof lateRules !== 'undefined' && lateRules && lateRules.lateFineEnabled) ? 'true' : 'false' %>;
+        const todayStr = '<%= today %>';
+        const startDate = '<%= (typeof lateRules !== 'undefined' && lateRules) ? lateRules.lateFineStartDate : '2026-12-01' %>';
+        const graceStr = '<%= (typeof lateRules !== 'undefined' && lateRules) ? lateRules.lateGraceTime : '07:35' %>';
+        const stepMin = <%= (typeof lateRules !== 'undefined' && lateRules) ? (lateRules.lateFineStepMinutes || 5) : 5 %>;
+        const fineAmt = <%= (typeof lateRules !== 'undefined' && lateRules) ? (lateRules.lateFineAmount || 2000) : 2000 %>;
+        const isTodayOff = <%= (typeof lockedWorkerOffDay !== 'undefined' && typeof todayWeekday !== 'undefined' && lockedWorkerOffDay && lockedWorkerOffDay === todayWeekday) ? 'true' : 'false' %>;
+        if (!hasMasukToday && !isTodayOff && ruleEnabled && todayStr >= startDate) {
+            const witaParts = now.toLocaleTimeString('en-GB', { hour12: false, timeZone: 'Asia/Makassar' }).split(':');
+            const curMins = parseInt(witaParts[0], 10) * 60 + parseInt(witaParts[1], 10);
+            const gParts = graceStr.split(':');
+            const graceMins = parseInt(gParts[0], 10) * 60 + parseInt(gParts[1], 10);
+            const diff = curMins - graceMins;
+            if (diff > 0) {
+                const estFine = Math.ceil(diff / stepMin) * fineAmt;
+                latePrev.textContent = `⚠️ Sudah lewat batas ${graceStr} WITA (${diff} menit) → estimasi denda: Rp ${estFine.toLocaleString('id-ID')}`;
+                latePrev.style.display = 'block';
+            } else {
+                latePrev.style.display = 'none';
+            }
+        }
+    }
 }
 setInterval(updateJam,1000); updateJam();
 
