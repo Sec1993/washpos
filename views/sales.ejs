@@ -95,9 +95,8 @@
                         </label>
                         <div class="border rounded p-2" style="max-height:260px; overflow-y:auto; background:#fff;">
                             <% 
-                                const isCuciUtama = (name) => /cuci\s+(motor|mobil)/i.test(name || '');
-                                const cuciServices = (services || []).filter(s => isCuciUtama(s.name)).sort((a,b) => (a.price || 0) - (b.price || 0));
-                                const addonServices = (services || []).filter(s => !isCuciUtama(s.name)).sort((a,b) => (a.price || 0) - (b.price || 0));
+                                const _cuciSvcs = (typeof cuciServices !== 'undefined' && Array.isArray(cuciServices)) ? cuciServices : [];
+                                const _addonSvcs = (typeof addonServices !== 'undefined' && Array.isArray(addonServices)) ? addonServices : [];
                             %>
 
                             <% if (services.length===0) { %>
@@ -106,12 +105,12 @@
 
                             <!-- MODE 1 MOTOR: Checklist Cuci Motor (Pilih Maks 1) -->
                             <div id="cuci1MotorWrap">
-                                <% if (cuciServices.length > 0) { %>
+                                <% if (_cuciSvcs.length > 0) { %>
                                     <div class="d-flex justify-content-between align-items-center mb-1 pb-1 border-bottom">
-                                        <span class="badge bg-primary" style="font-size: 11px;">🏍️ Paket Cuci Motor (Pilih Maks 1)</span>
+                                        <span class="badge bg-primary" style="font-size: 11px;">🏍️ Paket Cuci / Promo (Pilih Maks 1)</span>
                                         <small class="text-muted" style="font-size: 10px;">Otomatis ganti jika klik yang lain</small>
                                     </div>
-                                    <% cuciServices.forEach(s => { %>
+                                    <% _cuciSvcs.forEach(s => { %>
                                         <div class="form-check py-1">
                                             <input class="form-check-input layanan-check layanan-cuci" type="checkbox" name="service_names" value="<%= s.name %>" data-price="<%= s.price %>" data-commission="<%= s.commission || 0 %>" data-group="cuci" id="svc_<%= s.id %>" onchange="handleLayananChange(this)">
                                             <label class="form-check-label d-flex justify-content-between w-100" for="svc_<%= s.id %>">
@@ -129,12 +128,12 @@
                             </div>
 
                             <!-- LAYANAN TAMBAHAN (Aktif di Kedua Mode) -->
-                            <% if (addonServices.length > 0) { %>
+                            <% if (_addonSvcs.length > 0) { %>
                                 <div class="d-flex justify-content-between align-items-center mt-2 mb-1 pt-2 pb-1 border-top border-bottom">
                                     <span class="badge bg-secondary" style="font-size: 11px;">✨ Layanan Tambahan / Poles (Bisa Tambah)</span>
                                     <small class="text-muted" style="font-size: 10px;">Bisa dipilih bersamaan</small>
                                 </div>
-                                <% addonServices.forEach(s => { %>
+                                <% _addonSvcs.forEach(s => { %>
                                     <div class="form-check py-1">
                                         <input class="form-check-input layanan-check layanan-addon" type="checkbox" name="service_names" value="<%= s.name %>" data-price="<%= s.price %>" data-commission="<%= s.commission || 0 %>" data-group="addon" id="svc_<%= s.id %>" onchange="handleLayananChange(this)">
                                         <label class="form-check-label d-flex justify-content-between w-100" for="svc_<%= s.id %>">
@@ -284,7 +283,7 @@
         <div class="card shadow-sm">
             <div class="card-header bg-secondary text-white d-flex justify-content-between align-items-center">
                 <span>Riwayat Transaksi</span>
-                <small><%= total %> data • Hal <%= currentPage %>/<%= totalPages %></small>
+                <small><%= total %> transaksi • Hal <%= currentPage %>/<%= totalPages %></small>
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -634,12 +633,13 @@ function captureFotoQris(){
 }
 
 // Data Layanan Cuci Motor & Karyawan (dari backend)
-const CUCI_SERVICES = <%- JSON.stringify(cuciServices || []) %>;
+const CUCI_SERVICES = <%- JSON.stringify(_cuciSvcs || []) %>;
 const ALL_WORKERS = <%- JSON.stringify(workers || []) %>;
+const DEFAULT_CUCI_SVC = (CUCI_SERVICES.find(s => !/free/i.test(s.name)) || CUCI_SERVICES[0] || {}).name || 'Cuci Motor Kecil';
 
 let currentMotorCount = 1;
 let motorSlotsData = [
-    { plat: '', motorName: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
+    { plat: '', motorName: '', service: DEFAULT_CUCI_SVC, worker: '' }
 ];
 
 function setMotorCount(count) {
@@ -697,9 +697,8 @@ function setMotorCount(count) {
         // Sesuaikan jumlah elemen di motorSlotsData
         saveSlotsFromDom();
         while (motorSlotsData.length < count) {
-            const defaultSvc = CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil';
             const firstWorker = motorSlotsData[0] ? motorSlotsData[0].worker : '';
-            motorSlotsData.push({ plat: '', motorName: '', service: defaultSvc, worker: firstWorker });
+            motorSlotsData.push({ plat: '', motorName: '', service: DEFAULT_CUCI_SVC, worker: firstWorker });
         }
         if (motorSlotsData.length > count) {
             motorSlotsData = motorSlotsData.slice(0, count);
@@ -728,7 +727,7 @@ function setMotorCount(count) {
         });
 
         motorSlotsData = [
-            { plat: '', motorName: '', service: CUCI_SERVICES[0] ? CUCI_SERVICES[0].name : 'Cuci Motor Kecil', worker: '' }
+            { plat: '', motorName: '', service: DEFAULT_CUCI_SVC, worker: '' }
         ];
         renderMotorSlots();
 

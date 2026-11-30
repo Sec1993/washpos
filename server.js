@@ -252,6 +252,13 @@ async function getAccountSaldo(dbOrTx, accountName) {
     return row ? Number(row.saldo || 0) : 0;
 }
 
+const UNIT_COUNT_SQL = "COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0)";
+const ADDON_SERVICE_RE = /(poles|coating|helm|wax|jamur|vakum|salon|tambahan)/i;
+function isMainWashService(name) {
+    const n = String(name || '').trim();
+    return Boolean(n) && !ADDON_SERVICE_RE.test(n);
+}
+
 /**
  * Catat pasangan jurnal double-entry (Debit lalu Kredit) secara berurutan di dalam transaksi.
  */
@@ -719,16 +726,16 @@ app.get('/', requireLogin, async (req, res) => {
             ] = await Promise.all([
                 new Promise(r => db.all("SELECT * FROM inventory WHERE COALESCE(min_stock,5) > 0 AND stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT * FROM journals", (e, rows) => r(rows || []))),
-                new Promise(r => db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
+                new Promise(r => db.get(`SELECT ${UNIT_COUNT_SQL} as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)`, [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, row) => r(row ? row.total : 0))),
-                new Promise(r => db.get("SELECT COUNT(*) as c FROM sales", (e, row) => r(row ? row.c : 0))),
+                new Promise(r => db.get(`SELECT ${UNIT_COUNT_SQL} as c FROM sales`, (e, row) => r(row ? row.c : 0))),
                 new Promise(r => db.get("SELECT COUNT(*) as c FROM expenses", (e, row) => r(row ? row.c : 0))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.total : 0))),
-                new Promise(r => db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COUNT(*) as trx, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COALESCE(SUM(amount),0) as exp FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT strftime('%H', datetime(date, '+8 hours')) as jam, COUNT(*) as count FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY jam ORDER BY jam ASC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, COALESCE(SUM(price), 0) as total FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY akun", [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all(`SELECT strftime('%H', datetime(date, '+8 hours')) as jam, ${UNIT_COUNT_SQL} as count FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY jam ORDER BY jam ASC`, [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all(`SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, ${UNIT_COUNT_SQL} as units, COALESCE(SUM(price), 0) as total FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY akun`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT sc.worker_name, COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as motor, COALESCE(SUM(sc.price), 0) as omzet, COALESCE(SUM(sc.commission), 0) as komisi FROM sale_commissions sc WHERE date(datetime(sc.date, '+8 hours')) >= date(?) GROUP BY sc.worker_name ORDER BY motor DESC", [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT service_name, price FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [dateFilter], (e, rows) => r(rows || [])))
             ]);
@@ -863,7 +870,13 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
                             const safePage = Math.min(pageNum, totalPages);
                             const safeOffset = (safePage - 1) * limitNum;
                             db.all(`SELECT * FROM sales ${whereClause} ORDER BY id DESC LIMIT ? OFFSET ?`, [...params, limitNum, safeOffset], (err, recentSales) => {
-                                res.render('sales', { services, workers, accounts: akunBayar, recentSales, total, totalPages, currentPage: safePage, limit: limitNum, query: { from: from||'', to: to||'', search: search||'' }, kasKecil, qrisSaldo });
+                                const cuciServices = (services || [])
+                                    .filter(s => isMainWashService(s.name))
+                                    .sort((a, b) => ((/free/i.test(a.name) ? 1 : 0) - (/free/i.test(b.name) ? 1 : 0)) || ((a.price || 0) - (b.price || 0)));
+                                const addonServices = (services || [])
+                                    .filter(s => !isMainWashService(s.name))
+                                    .sort((a, b) => (a.price || 0) - (b.price || 0));
+                                res.render('sales', { services, cuciServices, addonServices, workers, accounts: akunBayar, recentSales, total, totalPages, currentPage: safePage, limit: limitNum, query: { from: from||'', to: to||'', search: search||'' }, kasKecil, qrisSaldo });
                             });
                         });
                     });
@@ -933,7 +946,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             const motorCount = parseInt(req.body.motor_count || '1', 10);
             const platSlashes = (license_plate.match(/\//g) || []).length;
             const effectiveMotorCount = Math.max(isNaN(motorCount) || motorCount < 1 ? 1 : motorCount, platSlashes + 1);
-            const cuciMotorServices = serviceNames.filter(n => /cuci\s+(motor|mobil)/i.test(n));
+            const cuciMotorServices = serviceNames.filter(n => isMainWashService(n));
 
             if (cuciMotorServices.length > effectiveMotorCount) {
                 cleanupFiles();
@@ -1037,8 +1050,8 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                             );
                         }
 
-                        // Rekam layanan tambahan (seperti Poles Helm) jika ada
-                        const addonServices = serviceNames.filter(n => !/cuci\s+(motor|mobil)/i.test(n));
+                        // Rekam layanan tambahan (seperti Poles Helm / Coating) jika ada
+                        const addonServices = serviceNames.filter(n => !isMainWashService(n));
                         const fallbackAddonWorker = (req.body.addon_worker || motorWorkers[0] || worker_name).trim();
                         for (const addonName of addonServices) {
                             const svcObj = serviceMap.get(addonName);
@@ -3508,7 +3521,7 @@ app.get('/reports', requireOwner, (req, res) => {
                         const firstDay=getWitaTime().toISOString().slice(0,8) + '01';
                         db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, todayRow)=>{
                             db.get(`SELECT SUM(price) as omzetBulan FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)`, [firstDay], (e, bulanRow)=>{
-                                db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COUNT(*) as trx, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?, '-6 days') GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [today], (e, tren)=>{
+                                db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?, '-6 days') GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [today], (e, tren)=>{
                                     db.all("SELECT * FROM accounts ORDER BY type, name ASC", (e, accounts)=>{
                         db.all("SELECT account_type, SUM(debit - credit) as saldo FROM journals GROUP BY account_type", (e, saldoRows)=>{
                             const saldoMap={};
