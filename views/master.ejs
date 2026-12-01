@@ -34,7 +34,7 @@
                         </div>
                         <div class="col-md-3 col-6">
                             <label class="form-label small text-muted mb-1">Tanggal Masuk</label>
-                            <input type="date" name="join_date" class="form-control form-control-sm" title="Tanggal Masuk" value="<%= new Date().toISOString().slice(0,10) %>">
+                            <input type="date" name="join_date" class="form-control form-control-sm" title="Tanggal Masuk" value="<%= (typeof todayWita !== 'undefined' && todayWita) ? todayWita : new Date().toISOString().slice(0,10) %>">
                         </div>
                         <div class="col-md-3 col-6">
                             <label class="form-label small text-muted mb-1">🏖️ Hari Off Mingguan</label>
@@ -145,7 +145,7 @@
                                     <button type="button" class="btn btn-xs btn-outline-primary py-0 px-2" style="font-size:12px;" onclick='openEditWorkerModal(<%= JSON.stringify(w) %>)'>
                                         ✏️ Edit
                                     </button>
-                                    <form action="/master/workers/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus karyawan <%= w.name %>? Data lama tetap tersimpan.')">
+                                    <form action="/master/workers/delete" method="POST" class="d-inline" data-confirm="Hapus karyawan <%= w.name %>? Data lama tetap tersimpan." onsubmit="return confirm(this.dataset.confirm)">
                                         <input type="hidden" name="id" value="<%= w.id %>">
                                         <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-2" style="font-size:12px;">Hapus</button>
                                     </form>
@@ -189,7 +189,7 @@
                                 <td><%= i+1 %></td>
                                 <td><span class="badge bg-warning text-dark"><%= c.name %></span></td>
                                 <td class="text-end">
-                                    <form action="/master/expense-categories/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus kategori <%= c.name %>?')">
+                                    <form action="/master/expense-categories/delete" method="POST" class="d-inline" data-confirm="Hapus kategori <%= c.name %>?" onsubmit="return confirm(this.dataset.confirm)">
                                         <input type="hidden" name="id" value="<%= c.id %>">
                                         <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
                                     </form>
@@ -292,7 +292,7 @@
                                         🔑 Sandi
                                     </button>
                                     <% if (u.id !== user.id && u.username !== 'owner') { %>
-                                    <form action="/master/users/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus akun login <%= u.username %>? Pengguna ini tidak akan bisa login lagi.')">
+                                    <form action="/master/users/delete" method="POST" class="d-inline" data-confirm="Hapus akun login <%= u.username %>? Pengguna ini tidak akan bisa login lagi." onsubmit="return confirm(this.dataset.confirm)">
                                         <input type="hidden" name="id" value="<%= u.id %>">
                                         <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
                                     </form>
@@ -379,20 +379,26 @@ function openRoleModal(id, username, currentRole) {
         <form action="/master/services/add" method="POST" class="mb-4" onsubmit="return validateRupiahForm(this)">
             <label class="form-label fw-bold">Tambah Menu Baru <small class="text-muted fw-normal">(nama unik & komisi pencuci, komisi boleh 0)</small></label>
             <div class="row g-2">
-                <div class="col-md-5">
+                <div class="col-md-4">
                     <input type="text" name="name" class="form-control" placeholder="Nama layanan... (unik, mis: Cuci Helm, Poles)" required minlength="2" maxlength="50">
                 </div>
-                <div class="col-md-3">
+                <div class="col-md-2">
                     <input type="text" name="price" class="form-control rupiah" placeholder="Harga Jual (15.000)" required>
                 </div>
                 <div class="col-md-2">
                     <input type="text" name="commission" class="form-control rupiah" data-allow-zero="true" placeholder="Komisi Pencuci (0 jika tanpa komisi)" value="0">
                 </div>
                 <div class="col-md-2">
+                    <select name="is_addon" class="form-select" title="Tipe Layanan">
+                        <option value="0" selected>Paket Cuci</option>
+                        <option value="1">Tambahan / Add-on</option>
+                    </select>
+                </div>
+                <div class="col-md-2">
                     <button class="btn btn-primary w-100" type="submit">+ Tambah</button>
                 </div>
             </div>
-            <small class="text-muted">Validasi: nama unik 2-50 karakter, harga jual min 1.000, komisi pencuci boleh 0 jika layanan tanpa komisi.</small>
+            <small class="text-muted">Validasi: nama unik 2-50 karakter, harga jual min 1.000, komisi pencuci boleh 0 jika layanan tanpa komisi. Pilih <strong>Tambahan / Add-on</strong> untuk layanan extra (seperti Cuci Helm, Fogging, Wax) agar tidak terhitung sebagai unit motor utama.</small>
         </form>
 
         <hr>
@@ -403,6 +409,7 @@ function openRoleModal(id, username, currentRole) {
                 <thead class="table-light">
                     <tr>
                         <th>Nama Layanan & Edit</th>
+                        <th>Tipe</th>
                         <th>Harga Jual</th>
                         <th>Komisi Pencuci</th>
                         <th class="text-center">Status</th>
@@ -411,18 +418,29 @@ function openRoleModal(id, username, currentRole) {
                 </thead>
                 <tbody>
                     <% if (services.length === 0) { %>
-                        <tr><td colspan="5" class="text-center text-muted">Belum ada layanan.</td></tr>
+                        <tr><td colspan="6" class="text-center text-muted">Belum ada layanan.</td></tr>
                     <% } %>
                     <% services.forEach(s => { %>
                     <tr class="<%= s.isActive === 0 ? 'table-secondary opacity-75' : '' %>">
-                        <td style="min-width:380px">
-                            <form action="/master/services/update" method="POST" class="d-flex gap-1 align-items-center" onsubmit="return validateRupiahForm(this) && confirm('Yakin update layanan <%= s.name %>?')">
+                        <td style="min-width:460px">
+                            <form action="/master/services/update" method="POST" class="d-flex gap-1 align-items-center" data-confirm="Yakin update layanan <%= s.name %>?" onsubmit="return validateRupiahForm(this) && confirm(this.dataset.confirm)">
                                 <input type="hidden" name="id" value="<%= s.id %>">
-                                <input type="text" name="name" value="<%= s.name %>" class="form-control form-control-sm" required minlength="2" maxlength="50" style="min-width:160px" title="Nama Layanan">
-                                <input type="text" name="price" value="<%= s.price %>" class="form-control form-control-sm rupiah" required style="width:110px" placeholder="Harga" title="Harga Jual">
-                                <input type="text" name="commission" value="<%= (typeof s.commission !== 'undefined' && s.commission !== null) ? s.commission : 0 %>" class="form-control form-control-sm rupiah" data-allow-zero="true" style="width:110px" placeholder="Komisi" title="Komisi Pencuci (boleh 0)">
+                                <input type="text" name="name" value="<%= s.name %>" class="form-control form-control-sm" required minlength="2" maxlength="50" style="min-width:150px" title="Nama Layanan">
+                                <input type="text" name="price" value="<%= s.price %>" class="form-control form-control-sm rupiah" required style="width:100px" placeholder="Harga" title="Harga Jual">
+                                <input type="text" name="commission" value="<%= (typeof s.commission !== 'undefined' && s.commission !== null) ? s.commission : 0 %>" class="form-control form-control-sm rupiah" data-allow-zero="true" style="width:100px" placeholder="Komisi" title="Komisi Pencuci (boleh 0)">
+                                <select name="is_addon" class="form-select form-select-sm" style="width:120px" title="Tipe Layanan">
+                                    <option value="0" <%= Number(s.is_addon) !== 1 ? 'selected' : '' %>>Paket Cuci</option>
+                                    <option value="1" <%= Number(s.is_addon) === 1 ? 'selected' : '' %>>Tambahan</option>
+                                </select>
                                 <button type="submit" class="btn btn-sm btn-outline-primary">Update</button>
                             </form>
+                        </td>
+                        <td>
+                            <% if (Number(s.is_addon) === 1) { %>
+                                <span class="badge bg-info text-dark">Tambahan</span>
+                            <% } else { %>
+                                <span class="badge bg-primary">Paket Cuci</span>
+                            <% } %>
                         </td>
                         <td><span class="fw-bold">Rp <%= s.price.toLocaleString('id-ID') %></span></td>
                         <td><span class="badge <%= (s.commission && s.commission > 0) ? 'bg-success' : 'bg-secondary' %>">Rp <%= (s.commission || 0).toLocaleString('id-ID') %></span></td>
@@ -437,16 +455,16 @@ function openRoleModal(id, username, currentRole) {
                             <form action="/master/services/toggle" method="POST" class="d-inline">
                                 <input type="hidden" name="id" value="<%= s.id %>">
                                 <% if (s.isActive !== 0) { %>
-                                    <button type="submit" class="btn btn-sm btn-outline-warning py-1 px-2" style="font-size:12px;" title="Nonaktifkan agar tidak muncul di kasir" onclick="return confirm('Nonaktifkan layanan <%= s.name %>? Layanan ini sementara tidak akan muncul di menu kasir.')">
+                                    <button type="submit" class="btn btn-sm btn-outline-warning py-1 px-2" style="font-size:12px;" title="Nonaktifkan agar tidak muncul di kasir" data-confirm="Nonaktifkan layanan <%= s.name %>? Layanan ini sementara tidak akan muncul di menu kasir." onclick="return confirm(this.dataset.confirm)">
                                         ⏸️ Nonaktifkan
                                     </button>
                                 <% } else { %>
-                                    <button type="submit" class="btn btn-sm btn-success py-1 px-2" style="font-size:12px;" title="Aktifkan kembali agar muncul di kasir" onclick="return confirm('Aktifkan kembali layanan <%= s.name %>? Layanan ini akan kembali muncul di menu kasir.')">
+                                    <button type="submit" class="btn btn-sm btn-success py-1 px-2" style="font-size:12px;" title="Aktifkan kembali agar muncul di kasir" data-confirm="Aktifkan kembali layanan <%= s.name %>? Layanan ini akan kembali muncul di menu kasir." onclick="return confirm(this.dataset.confirm)">
                                         ▶️ Aktifkan
                                     </button>
                                 <% } %>
                             </form>
-                            <form action="/master/services/delete" method="POST" class="d-inline ms-1" onsubmit="return confirm('Hapus permanen layanan <%= s.name %>?')">
+                            <form action="/master/services/delete" method="POST" class="d-inline ms-1" data-confirm="Hapus permanen layanan <%= s.name %>?" onsubmit="return confirm(this.dataset.confirm)">
                                 <input type="hidden" name="id" value="<%= s.id %>">
                                 <button type="submit" class="btn btn-sm btn-outline-danger py-1 px-2" style="font-size:12px;">Hapus</button>
                             </form>
@@ -719,8 +737,9 @@ function openRoleModal(id, username, currentRole) {
                         <input class="form-check-input" type="checkbox" name="auto_send" id="autoSendSwitch" value="1" <%= (typeof telegramAutoSend === 'undefined' || telegramAutoSend) ? 'checked' : '' %>>
                         <label class="form-check-label fw-bold" for="autoSendSwitch">Kirim Laporan & File pos.db Otomatis Setiap Hari</label>
                     </div>
-                    <span class="badge <%= (typeof telegramLastReportDate !== 'undefined' && telegramLastReportDate === new Date().toISOString().slice(0, 10)) ? 'bg-success' : 'bg-secondary' %>">
-                        <%= (typeof telegramLastReportDate !== 'undefined' && telegramLastReportDate === new Date().toISOString().slice(0, 10)) ? '✅ Laporan Hari Ini Sudah Terkirim' : '⏳ Menunggu Jadwal Jam Tutup' %>
+                    <% const _witaToday = (typeof todayWita !== 'undefined' && todayWita) ? todayWita : new Date().toISOString().slice(0, 10); %>
+                    <span class="badge <%= (typeof telegramLastReportDate !== 'undefined' && telegramLastReportDate === _witaToday) ? 'bg-success' : 'bg-secondary' %>">
+                        <%= (typeof telegramLastReportDate !== 'undefined' && telegramLastReportDate === _witaToday) ? '✅ Laporan Hari Ini Sudah Terkirim' : '⏳ Menunggu Jadwal Jam Tutup' %>
                     </span>
                 </div>
                 <div class="row g-2 align-items-center">

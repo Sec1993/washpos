@@ -58,7 +58,7 @@
                             <% accounts.forEach(a=>{ %>
                             <tr>
                                 <td>
-                                    <form action="/akun/edit" method="POST" class="d-flex gap-1" onsubmit="return confirm('Yakin ubah <%= a.name %>? Saldo & jurnal akan ikut nama baru.')">
+                                    <form action="/akun/edit" method="POST" class="d-flex gap-1" data-confirm="Yakin ubah <%= a.name %>? Saldo & jurnal akan ikut nama baru." onsubmit="return confirm(this.dataset.confirm)">
                                         <input type="hidden" name="id" value="<%= a.id %>">
                                         <input type="text" name="name" value="<%= a.name %>" class="form-control form-control-sm" required minlength="2" maxlength="50" style="min-width:140px">
                                         <select name="type" class="form-select form-select-sm" style="width:110px">
@@ -73,7 +73,7 @@
                                 </td>
                                 <td class="text-end fw-bold <%= (saldoMap[a.name]||0) <0 ? 'text-danger' : 'text-success' %>">Rp <%= (saldoMap[a.name]||0).toLocaleString('id-ID') %></td>
                                 <td class="text-end">
-                                    <form action="/akun/hapus" method="POST" class="d-inline" onsubmit="return confirm('Hapus akun <%= a.name %>? Hanya bisa jika saldo 0.')">
+                                    <form action="/akun/hapus" method="POST" class="d-inline" data-confirm="Hapus akun <%= a.name %>? Hanya bisa jika saldo 0." onsubmit="return confirm(this.dataset.confirm)">
                                         <input type="hidden" name="id" value="<%= a.id %>">
                                         <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
                                     </form>

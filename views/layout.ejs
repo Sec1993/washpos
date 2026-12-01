@@ -193,10 +193,11 @@
             t.className='toast align-items-center text-bg-'+type+' border-0';
             new bootstrap.Toast(t, {delay:3000}).show();
         }
-        // loading state untuk semua form submit
+        // loading state untuk semua form submit (jangan kunci tombol jika validation/confirm dibatalkan)
         document.addEventListener('DOMContentLoaded', ()=>{
             document.querySelectorAll('form').forEach(f=>{
-                f.addEventListener('submit', ()=>{
+                f.addEventListener('submit', (e)=>{
+                    if (e.defaultPrevented) return;
                     const btn=f.querySelector('button[type=submit]');
                     if(btn){ btn.dataset.orig=btn.innerHTML; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Memproses...'; btn.disabled=true; setTimeout(()=>{btn.disabled=false; btn.innerHTML=btn.dataset.orig;}, 4000); }
                 });

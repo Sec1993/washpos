@@ -37,7 +37,12 @@ function getTelegramSettings() {
 async function sendTelegramDocumentHelper(botToken, chatId, caption = '') {
     const cleanToken = String(botToken || '').trim();
     const cleanChatId = String(chatId || '').trim();
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Makassar',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(new Date());
     const dbPath = path.resolve(__dirname, 'data', 'pos.db');
     let fileBuffer = null;
 
@@ -171,7 +176,9 @@ async function sendTelegramTest(senderName = 'Owner') {
  */
 async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir' }) {
     const { botToken, chatId, shopName } = await getTelegramSettings();
-    if (!botToken || !chatId) {
+    const cleanToken = String(botToken || '').trim();
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanToken || !cleanChatId) {
         return { 
             success: false, 
             message: 'Bot Token atau Chat ID Telegram belum diatur. Silakan atur di menu Master.' 
@@ -293,11 +300,11 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
 
     try {
         // 1. Kirim pesan ringkasan teks
-        const msgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        const msgRes = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                chat_id: chatId,
+                chat_id: cleanChatId,
                 text: reportMsg,
                 parse_mode: 'HTML'
             })
@@ -316,8 +323,8 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
         let fileError = null;
         if (includeDb) {
             const docResult = await sendTelegramDocumentHelper(
-                botToken, 
-                chatId, 
+                cleanToken, 
+                cleanChatId, 
                 `💾 <b>Backup Database SQLite (pos.db) — ${targetDate}</b>\n<i>Berkas arsip cadangan data seluruh transaksi & master.</i>`
             );
             if (docResult.success) {
@@ -338,61 +345,77 @@ async function sendTelegramReport({ date, includeDb = true, senderName = 'Kasir'
     }
 }
 
+let isAutoReportRunning = false;
+
 /**
  * Pengecekan otomatis jadwal pengiriman laporan Telegram setiap jam 20:00 (atau sesuai jadwal).
  */
 async function checkAndRunScheduledReport() {
-    const settings = await getTelegramSettings();
-    const { botToken, chatId, autoSend, autoSendTime, timezone, lastReportDate } = settings;
-
-    if (!botToken || !chatId) {
-        return { success: false, skipped: true, reason: 'Telegram bot token atau chat ID belum diatur.' };
+    if (isAutoReportRunning) {
+        return { success: true, skipped: true, reason: 'Pengiriman laporan otomatis sedang berjalan.' };
     }
+    isAutoReportRunning = true;
+    try {
+        const settings = await getTelegramSettings();
+        const { botToken, chatId, autoSend, autoSendTime, timezone, lastReportDate } = settings;
 
-    if (!autoSend) {
-        return { success: false, skipped: true, reason: 'Pengiriman otomatis Telegram dinonaktifkan.' };
+        if (!botToken || !chatId) {
+            return { success: false, skipped: true, reason: 'Telegram bot token atau chat ID belum diatur.' };
+        }
+
+        if (!autoSend) {
+            return { success: false, skipped: true, reason: 'Pengiriman otomatis Telegram dinonaktifkan.' };
+        }
+
+        const now = new Date();
+        const timeStr = new Intl.DateTimeFormat('en-GB', {
+            timeZone: timezone,
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23'
+        }).format(now);
+
+        const dateStr = new Intl.DateTimeFormat('en-CA', {
+            timeZone: timezone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+        }).format(now);
+
+        if (lastReportDate === dateStr) {
+            return { success: true, skipped: true, reason: `Laporan hari ini (${dateStr}) sudah pernah terkirim ke Telegram.` };
+        }
+
+        if (timeStr < autoSendTime) {
+            return { success: true, skipped: true, reason: `Belum masuk jam target (sekarang: ${timeStr}, target: ${autoSendTime} ${timezone})` };
+        }
+
+        const tzLabel = timezone.includes('Makassar') ? 'WITA' : (timezone.includes('Jayapura') ? 'WIT' : 'WIB');
+        console.log(`[Telegram Auto-Report] Waktu ${timeStr} mencapai jadwal ${autoSendTime} (${tzLabel}). Mengirim laporan otomatis & backup pos.db tanggal ${dateStr}...`);
+
+        const result = await sendTelegramReport({
+            date: dateStr,
+            includeDb: true,
+            senderName: `Sistem Otomatis (Penutupan ${autoSendTime} ${tzLabel})`
+        });
+
+        if (result.success) {
+            await new Promise((resolve) => {
+                db.run(
+                    "INSERT INTO settings (key, value) VALUES ('telegram_last_auto_report_date', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [dateStr],
+                    () => resolve()
+                );
+            });
+            console.log(`[Telegram Auto-Report] Sukses mengirim rekap & file pos.db ke Telegram.`);
+        } else {
+            console.error(`[Telegram Auto-Report] Gagal: ${result.message}`);
+        }
+
+        return result;
+    } finally {
+        isAutoReportRunning = false;
     }
-
-    const now = new Date();
-    const timeStr = new Intl.DateTimeFormat('id-ID', {
-        timeZone: timezone,
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false
-    }).format(now).replace('.', ':');
-
-    const dateStr = new Intl.DateTimeFormat('en-CA', {
-        timeZone: timezone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-    }).format(now);
-
-    if (lastReportDate === dateStr) {
-        return { success: true, skipped: true, reason: `Laporan hari ini (${dateStr}) sudah pernah terkirim ke Telegram.` };
-    }
-
-    if (timeStr < autoSendTime) {
-        return { success: true, skipped: true, reason: `Belum masuk jam target (sekarang: ${timeStr}, target: ${autoSendTime} ${timezone})` };
-    }
-
-    const tzLabel = timezone.includes('Makassar') ? 'WITA' : (timezone.includes('Jayapura') ? 'WIT' : 'WIB');
-    console.log(`[Telegram Auto-Report] Waktu ${timeStr} mencapai jadwal ${autoSendTime} (${tzLabel}). Mengirim laporan otomatis & backup pos.db tanggal ${dateStr}...`);
-
-    const result = await sendTelegramReport({
-        date: dateStr,
-        includeDb: true,
-        senderName: `Sistem Otomatis (Penutupan ${autoSendTime} ${tzLabel})`
-    });
-
-    if (result.success) {
-        db.run("INSERT INTO settings (key, value) VALUES ('telegram_last_auto_report_date', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [dateStr]);
-        console.log(`[Telegram Auto-Report] Sukses mengirim rekap & file pos.db ke Telegram.`);
-    } else {
-        console.error(`[Telegram Auto-Report] Gagal: ${result.message}`);
-    }
-
-    return result;
 }
 
 module.exports = {

@@ -51,7 +51,7 @@
     <div class="row"><span>Nama:</span> <span class="fw-bold"><%= workerName %></span></div>
     <div class="row"><span>Jabatan:</span> <span class="fw-bold"><%= (typeof workerRole !== 'undefined' && workerRole === 'Admin') ? 'Admin / Kasir' : 'Pencuci Motor' %></span></div>
     <div class="row"><span>Periode Gaji:</span> <span><%= from %> s/d <%= to %></span></div>
-    <div class="row"><span>Tanggal Cetak:</span> <span><%= new Date(printedAt).toLocaleString('id-ID') %></span></div>
+    <div class="row"><span>Tanggal Cetak:</span> <span><%= typeof formatWitaDate === 'function' ? formatWitaDate(printedAt, true) : new Date(printedAt).toLocaleString('id-ID', { timeZone: 'Asia/Makassar' }) %></span></div>
     <hr>
 
     <!-- 1. Rincian Kehadiran (Absensi) -->
@@ -156,7 +156,7 @@
                             <small class="text-primary">(🏍️ <%= r.motor_name %>)</small>
                         <% } %>
                         <br>
-                        <small style="font-size:10px;"><%= new Date(r.date).toLocaleDateString('id-ID') %></small>
+                        <small style="font-size:10px;"><%= typeof formatWitaDate === 'function' ? formatWitaDate(r.date) : new Date(r.date).toLocaleDateString('id-ID', { timeZone: 'Asia/Makassar' }) %></small>
                     </td>
                     <td><small><%= r.service_name %></small></td>
                     <td class="text-end fw-bold">Rp <%= (r.commission || 0).toLocaleString('id-ID') %></td>

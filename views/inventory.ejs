@@ -435,7 +435,7 @@
                                     onclick="openEditItemModal(this)">
                                     ✏️ Edit Item
                                 </button>
-                                <form action="/inventory/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus barang <%= item.name %>? Stok <%= item.stock %> <%= item.unit %>, pegangan aktif, dan riwayat siklusnya akan dihapus.')">
+                                <form action="/inventory/delete" method="POST" class="d-inline" data-confirm="Hapus barang <%= item.name %>? Stok <%= item.stock %> <%= item.unit %>, pegangan aktif, dan riwayat siklusnya akan dihapus." onsubmit="return confirm(this.dataset.confirm)">
                                     <input type="hidden" name="id" value="<%= item.id %>">
                                     <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
                                 </form>
@@ -676,7 +676,7 @@
                         <td><small><%= c.recorded_by || '-' %></small></td>
                         <% if (isOwnerUser) { %>
                         <td class="text-end">
-                            <form action="/inventory/cycle/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus riwayat siklus <%= c.item_name %> (<%= c.holder_name || "Outlet" %>) ini?')">
+                            <form action="/inventory/cycle/delete" method="POST" class="d-inline" data-confirm="Hapus riwayat siklus <%= c.item_name %> (<%= c.holder_name || 'Outlet' %>) ini?" onsubmit="return confirm(this.dataset.confirm)">
                                 <input type="hidden" name="cycle_id" value="<%= c.id %>">
                                 <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-2">Hapus</button>
                             </form>

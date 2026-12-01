@@ -120,7 +120,7 @@
                             </td>
                             <td class="text-center">
                                 <% if (s.photo) { %>
-                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:12px;" onclick="showBuktiModal('<%= s.photo %>', '<%= s.license_plate %>', '<%= Number(s.price).toLocaleString('id-ID') %>')">
+                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:12px;" data-photo="<%= s.photo %>" data-plat="<%= s.license_plate %>" data-nominal="<%= Number(s.price).toLocaleString('id-ID') %>" onclick="showBuktiModalBtn(this)">
                                         📷 Lihat Bukti
                                     </button>
                                 <% } else { %>
@@ -220,6 +220,9 @@
 </div>
 
 <script>
+function showBuktiModalBtn(btn) {
+    showBuktiModal(btn.dataset.photo || '', btn.dataset.plat || '', btn.dataset.nominal || '0');
+}
 function showBuktiModal(photoUrl, plat, nominal) {
     document.getElementById('buktiModalImg').src = photoUrl;
     document.getElementById('buktiModalDownload').href = photoUrl;

@@ -139,7 +139,8 @@ db.serialize(() => {
         price REAL,
         category TEXT DEFAULT 'Motor Kecil',
         isActive INTEGER DEFAULT 1,
-        commission REAL DEFAULT 0
+        commission REAL DEFAULT 0,
+        is_addon INTEGER DEFAULT 0
     )`);
 
     // 3. Workers table (Pencuci & Admin)
@@ -434,6 +435,15 @@ db.serialize(() => {
         db.run("UPDATE services SET commission=10000 WHERE name='Cuci Helm Premium' AND commission IS NULL");
         db.run("UPDATE services SET commission=25000 WHERE name='Coating Motor' AND commission IS NULL");
         db.run("UPDATE services SET commission=ROUND(price * 0.3) WHERE commission IS NULL");
+    });
+    db.run(`ALTER TABLE services ADD COLUMN is_addon INTEGER DEFAULT 0`, (err) => {
+        if (!err) {
+            db.run(`UPDATE services SET is_addon = CASE
+                WHEN LOWER(name) LIKE '%poles%' OR LOWER(name) LIKE '%coating%' OR LOWER(name) LIKE '%helm%'
+                  OR LOWER(name) LIKE '%wax%' OR LOWER(name) LIKE '%jamur%' OR LOWER(name) LIKE '%vakum%'
+                  OR LOWER(name) LIKE '%salon%' OR LOWER(name) LIKE '%tambahan%'
+                THEN 1 ELSE 0 END`);
+        }
     });
 
     // 12. Payroll Records (Riwayat Slip & Pembayaran Gaji Karyawan)

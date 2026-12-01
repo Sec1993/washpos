@@ -116,7 +116,7 @@
                             <% } %>
                             <% expenses.forEach(e => { %>
                             <tr>
-                                <td><small><%= new Date(e.date).toLocaleString('id-ID') %></small></td>
+                                <td><small><%= typeof formatWitaDate === 'function' ? formatWitaDate(e.date, true) : new Date(e.date).toLocaleString('id-ID', { timeZone: 'Asia/Makassar' }) %></small></td>
                                 <td><span class="badge bg-warning text-dark"><%= e.category %></span></td>
                                 <td>Rp <%= e.amount.toLocaleString('id-ID') %></td>
                                 <td>

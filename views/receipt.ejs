@@ -305,14 +305,15 @@
                 }
             }
 
-            // 3. Teks Header
-            const shopName = "<%= (typeof shopSettings !== 'undefined' && shopSettings.shop_name) ? shopSettings.shop_name : 'Prime Motowash' %>";
-            const shopAddress = "<%= (typeof shopSettings !== 'undefined' && shopSettings.shop_address) ? shopSettings.shop_address : '' %>";
-            const shopPhone = "<%= (typeof shopSettings !== 'undefined' && shopSettings.shop_phone) ? shopSettings.shop_phone : '' %>";
-            const dateStr = "<%= formatWitaLocal(sale.date) %>";
-            const footer = "<%= ((typeof shopSettings !== 'undefined' && shopSettings.receipt_footer) ? shopSettings.receipt_footer : 'Terima kasih atas kunjungan Anda').replace(/!+$/, '').trim() %>";
-            const feedback = "<%= (typeof shopSettings !== 'undefined' && shopSettings.receipt_feedback) ? shopSettings.receipt_feedback : 'Jika ada saran dan kritik silahkan hubungi 082187777080' %>";
-            const receiptNum = "<%= (typeof receiptNumber !== 'undefined') ? receiptNumber : ('#' + String(sale.id).padStart(4, '0')) %>";
+            // 3. Teks Header (serialisasi aman via JSON agar karakter & / " tidak rusak)
+            <% const escJs = (v) => JSON.stringify(String(v == null ? '' : v)).replace(/</g, '\\u003c'); %>
+            const shopName = <%- escJs((typeof shopSettings !== 'undefined' && shopSettings.shop_name) ? shopSettings.shop_name : 'Prime Motowash') %>;
+            const shopAddress = <%- escJs((typeof shopSettings !== 'undefined' && shopSettings.shop_address) ? shopSettings.shop_address : '') %>;
+            const shopPhone = <%- escJs((typeof shopSettings !== 'undefined' && shopSettings.shop_phone) ? shopSettings.shop_phone : '') %>;
+            const dateStr = <%- escJs(formatWitaLocal(sale.date)) %>;
+            const footer = <%- escJs(((typeof shopSettings !== 'undefined' && shopSettings.receipt_footer) ? shopSettings.receipt_footer : 'Terima kasih atas kunjungan Anda').replace(/!+$/, '').trim()) %>;
+            const feedback = <%- escJs((typeof shopSettings !== 'undefined' && shopSettings.receipt_feedback) ? shopSettings.receipt_feedback : 'Jika ada saran dan kritik silahkan hubungi 082187777080') %>;
+            const receiptNum = <%- escJs((typeof receiptNumber !== 'undefined') ? receiptNumber : ('#' + String(sale.id).padStart(4, '0'))) %>;
 
             let headerTxt = "";
             headerTxt += "\x1B\x61\x01"; // Center align
@@ -324,8 +325,8 @@
             headerTxt += "\x1B\x61\x00"; // Left align
             headerTxt += "Waktu   : " + dateStr + "\n";
             headerTxt += "No. Nota: " + receiptNum + "\n";
-            const platVal = <%- JSON.stringify(String(sale.license_plate || '')).replace(/</g, '\\u003c') %>;
-            const motorNameVal = <%- JSON.stringify(String(sale.motor_name || '').trim()).replace(/</g, '\\u003c') %>;
+            const platVal = <%- escJs(sale.license_plate || '') %>;
+            const motorNameVal = <%- escJs(String(sale.motor_name || '').trim()) %>;
             if (platVal.includes('/') || platVal.length > 20) {
                 headerTxt += "Plat:\n";
                 const parts = platVal.split(/\s*[\/,]\s*/);
@@ -345,22 +346,22 @@
                     headerTxt += "Motor   : " + motorNameVal + "\n";
                 }
             }
-            headerTxt += "Plgn    : <%= sale.customer_name %>\n";
+            headerTxt += "Plgn    : " + <%- escJs(sale.customer_name || '') %> + "\n";
             <% if (typeof workerItems !== 'undefined' && workerItems && workerItems.length > 1) { %>
                 headerTxt += "Pencuci per Motor:\n";
                 <% workerItems.forEach((wi) => { %>
-                    headerTxt += " - <%= wi.motor_index > 0 ? (wi.license_plate + (wi.motor_name ? ' (' + wi.motor_name + ')' : '') + ': ') : (wi.service_name + ': ') %><%= wi.worker_name %>\n";
+                    headerTxt += " - " + <%- escJs((wi.motor_index > 0 ? (wi.license_plate + (wi.motor_name ? ' (' + wi.motor_name + ')' : '') + ': ') : (wi.service_name + ': ')) + (wi.worker_name || '')) %> + "\n";
                 <% }) %>
             <% } else { %>
-                headerTxt += "Pencuci : <%= sale.worker_name %>\n";
+                headerTxt += "Pencuci : " + <%- escJs(sale.worker_name || '') %> + "\n";
             <% } %>
             headerTxt += "--------------------------------\n";
             headerTxt += "Layanan:\n";
             <% if (typeof serviceItems !== 'undefined' && serviceItems && serviceItems.length > 0) { %>
                 <% serviceItems.forEach(item => { %>
                     {
-                        const name = "- " + "<%= item.name %>";
-                        const pr = "<%= item.price ? Number(item.price).toLocaleString('id-ID') : '' %>";
+                        const name = "- " + <%- escJs(item.name || '') %>;
+                        const pr = <%- escJs(item.price ? Number(item.price).toLocaleString('id-ID') : '') %>;
                         if (pr) {
                             const spaces = Math.max(1, 32 - name.length - pr.length);
                             headerTxt += name + " ".repeat(spaces) + pr + "\n";
@@ -371,16 +372,16 @@
                 <% }) %>
             <% } else { %>
                 <% (sale.service_name||'').split(',').forEach(lay => { %>
-                    headerTxt += " - <%= lay.trim() %>\n";
+                    headerTxt += " - " + <%- escJs(lay.trim()) %> + "\n";
                 <% }) %>
             <% } %>
             <% if (sale.discount && sale.discount > 0) { %>
-                headerTxt += "Diskon (<%= sale.promo_name || 'Grab' %>) : -Rp <%= Number(sale.discount).toLocaleString('id-ID') %>\n";
+                headerTxt += "Diskon (" + <%- escJs(sale.promo_name || 'Grab') %> + ") : -Rp <%= Number(sale.discount).toLocaleString('id-ID') %>\n";
             <% } %>
             headerTxt += "--------------------------------\n";
             headerTxt += "\x1B\x21\x08Total   : Rp <%= sale.price.toLocaleString('id-ID') %>\x1B\x21\x00\n"; // Bold
-            headerTxt += "Bayar   : <%= sale.akun_kas || 'Kas Kecil (Tunai)' %>\n";
-            headerTxt += "Kasir   : <%= sale.admin_name %>\n";
+            headerTxt += "Bayar   : " + <%- escJs(sale.akun_kas || 'Kas Kecil (Tunai)') %> + "\n";
+            headerTxt += "Kasir   : " + <%- escJs(sale.admin_name || '') %> + "\n";
             headerTxt += "--------------------------------\n";
             headerTxt += "\x1B\x61\x01"; // Center align
             headerTxt += footer + "\n";

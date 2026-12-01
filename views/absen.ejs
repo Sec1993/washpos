@@ -158,7 +158,7 @@
                                             </form>
                                         <% } %>
                                         <% if (user && user.role === 'owner') { %>
-                                            <form action="/absen/hapus" method="POST" class="d-inline" onsubmit="return confirm('Hapus data absen <%= r.worker_name || r.username %> (<%= r.type %> <%= r.time %>)?')">
+                                            <form action="/absen/hapus" method="POST" class="d-inline" data-confirm="Hapus data absen <%= r.worker_name || r.username %> (<%= r.type %> <%= r.time %>)?" onsubmit="return confirm(this.dataset.confirm)">
                                                 <input type="hidden" name="id" value="<%= r.id %>">
                                                 <button type="submit" class="btn btn-sm btn-outline-danger py-0">Hapus</button>
                                             </form>

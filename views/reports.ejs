@@ -21,14 +21,15 @@
 
 <!-- KPI 6.3 & 6.11 + Kas Besar/Kecil -->
 <div class="row mb-3">
-    <div class="col-md-3"><div class="card text-bg-success"><div class="card-body"><h6>Pendapatan (filter)</h6><h4 class="mb-0">Rp <%= totalPendapatan.toLocaleString('id-ID') %></h4><small>Kredit - Debit</small></div></div></div>
-    <div class="col-md-3"><div class="card text-bg-danger"><div class="card-body"><h6>Biaya (filter)</h6><h4 class="mb-0">Rp <%= totalBiaya.toLocaleString('id-ID') %></h4><small>Debit - Kredit</small></div></div></div>
-    <div class="col-md-3"><div class="card <%= labaBersih>=0?'text-bg-primary':'text-bg-warning' %>"><div class="card-body"><h6>Laba Bersih</h6><h4 class="mb-0">Rp <%= labaBersih.toLocaleString('id-ID') %></h4><small>Pendapatan - Biaya</small></div></div></div>
-    <div class="col-md-3"><div class="card text-bg-dark"><div class="card-body"><h6>Total Kas & Bank</h6><h4 class="mb-0">Rp <%= totalKas.toLocaleString('id-ID') %></h4><small>Seluruh Akun Keuangan</small></div></div></div>
+    <div class="col-md-3"><div class="card text-bg-success"><div class="card-body"><h6>Pendapatan (filter)</h6><h4 class="mb-0" id="kpiPendapatan">Rp <%= totalPendapatan.toLocaleString('id-ID') %></h4><small>Kredit - Debit</small></div></div></div>
+    <div class="col-md-3"><div class="card text-bg-danger"><div class="card-body"><h6>Biaya (filter)</h6><h4 class="mb-0" id="kpiBiaya">Rp <%= totalBiaya.toLocaleString('id-ID') %></h4><small>Debit - Kredit</small></div></div></div>
+    <div class="col-md-3"><div class="card <%= labaBersih>=0?'text-bg-primary':'text-bg-warning' %>"><div class="card-body"><h6>Laba Bersih</h6><h4 class="mb-0" id="kpiLabaBersih">Rp <%= labaBersih.toLocaleString('id-ID') %></h4><small>Pendapatan - Biaya</small></div></div></div>
+    <div class="col-md-3"><div class="card text-bg-dark"><div class="card-body"><h6>Total Kas & Bank</h6><h4 class="mb-0" id="kpiTotalKas">Rp <%= totalKas.toLocaleString('id-ID') %></h4><small>Seluruh Akun Keuangan</small></div></div></div>
 </div>
 <div class="row mb-3">
     <% (accounts || []).forEach(acc => { 
-        const bal = (typeof fAkunSaldo !== 'undefined' && fAkunSaldo[acc.name] !== undefined) ? fAkunSaldo[acc.name] : (saldoMap[acc.name] || 0);
+        const useFiltered = (typeof isFiltered !== 'undefined' && isFiltered);
+        const bal = useFiltered ? ((typeof fAkunSaldo !== 'undefined' && fAkunSaldo[acc.name] !== undefined) ? fAkunSaldo[acc.name] : 0) : (saldoMap[acc.name] || 0);
         let borderClass = 'border-secondary';
         let badgeBg = 'bg-secondary';
         if (acc.name === 'Kas Kecil') { borderClass = 'border-primary'; badgeBg = 'bg-primary'; }
@@ -51,7 +52,7 @@
 </div>
 
 <div class="row mb-3">
-    <div class="col-md-4"><div class="card"><div class="card-body"><h6>Hari Ini</h6><div class="d-flex justify-content-between"><span><%= kpiToday.c %> trx</span><strong>Rp <%= (kpiToday.omzet||0).toLocaleString('id-ID') %></strong></div></div></div></div>
+    <div class="col-md-4"><div class="card"><div class="card-body"><h6>Hari Ini</h6><div class="d-flex justify-content-between"><span><%= kpiToday.c %> motor</span><strong>Rp <%= (kpiToday.omzet||0).toLocaleString('id-ID') %></strong></div></div></div></div>
     <div class="col-md-4"><div class="card"><div class="card-body"><h6>Bulan Ini</h6><div class="d-flex justify-content-between"><span>Omzet</span><strong>Rp <%= (kpiBulan.omzetBulan||0).toLocaleString('id-ID') %></strong></div></div></div></div>
     <div class="col-md-4"><div class="card"><div class="card-body"><h6>Persediaan</h6><div class="d-flex justify-content-between"><span>Total stok unit</span><strong><%= totalStock %></strong></div></div></div></div>
 </div>
@@ -159,7 +160,8 @@
             <div class="card-header bg-dark text-white">6.4 Neraca (as of filter) — Saldo Kas & Bank</div>
             <div class="card-body">
                 <% (accounts || []).forEach(acc => { 
-                    const bal = (typeof fAkunSaldo !== 'undefined' && fAkunSaldo[acc.name] !== undefined) ? fAkunSaldo[acc.name] : (saldoMap[acc.name] || 0);
+                    const useFiltered = (typeof isFiltered !== 'undefined' && isFiltered);
+                    const bal = useFiltered ? ((typeof fAkunSaldo !== 'undefined' && fAkunSaldo[acc.name] !== undefined) ? fAkunSaldo[acc.name] : 0) : (saldoMap[acc.name] || 0);
                 %>
                 <div class="d-flex justify-content-between small py-1 border-bottom">
                     <span>Aset - <%= acc.name %> (<%= acc.type %>)</span>
@@ -213,18 +215,27 @@ if(ctx && trenData.length){
         }
     });
 }
+const allJournalsForExport = <%- JSON.stringify((allJournals || []).slice().reverse().map(j => ({
+    date: typeof formatWitaDate === 'function' ? formatWitaDate(j.date, true) : String(j.date || ''),
+    description: j.description || '',
+    account_type: j.account_type || '',
+    debit: Number(j.debit || 0),
+    credit: Number(j.credit || 0)
+}))).replace(/</g, '\\u003c') %>;
+const reportTodayWita = <%- JSON.stringify(typeof todayWita !== 'undefined' ? todayWita : new Date().toISOString().slice(0,10)) %>;
 function exportExcel(){
-    const table=document.getElementById('jurnalTable');
-    const ws_data=[['Tanggal','Deskripsi','Akun','Debit','Kredit']];
-    table.querySelectorAll('tbody tr').forEach(tr=>{
-        const tds=[...tr.querySelectorAll('td')];
-        if(tds.length===5 && !tds[0].innerText.includes('Tidak ada')){
-            ws_data.push([tds[0].innerText, tds[1].innerText, tds[2].innerText, tds[3].innerText, tds[4].innerText]);
-        }
+    const ws_data=[['Tanggal (WITA)','Deskripsi','Akun','Debit','Kredit']];
+    allJournalsForExport.forEach(j => {
+        ws_data.push([
+            j.date,
+            j.description,
+            j.account_type,
+            j.debit > 0 ? ('Rp ' + j.debit.toLocaleString('id-ID')) : '-',
+            j.credit > 0 ? ('Rp ' + j.credit.toLocaleString('id-ID')) : '-'
+        ]);
     });
     const ws=XLSX.utils.aoa_to_sheet(ws_data);
-    ws['!cols']=[{wch:18},{wch:40},{wch:12},{wch:15},{wch:15}];
-    // header style
+    ws['!cols']=[{wch:20},{wch:44},{wch:18},{wch:16},{wch:16}];
     const range=XLSX.utils.decode_range(ws['!ref']);
     for(let c=range.s.c; c<=range.e.c; c++){
         const cell=ws[XLSX.utils.encode_cell({r:0,c})];
@@ -232,9 +243,14 @@ function exportExcel(){
     }
     const wb=XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Jurnal");
-    // tambah sheet Laba Rugi & Neraca ringkas
-    const ws2=XLSX.utils.aoa_to_sheet([['Laba Rugi'],['Pendapatan', document.querySelector('.card.text-bg-success h4')?.innerText||''],['Biaya', document.querySelector('.card.text-bg-danger h4')?.innerText||''],['Laba Bersih', document.querySelector('.card h4.text-primary, .card h4.text-warning')?.innerText||'']]);
+    const ws2=XLSX.utils.aoa_to_sheet([
+        ['Laba Rugi & Kas'],
+        ['Pendapatan', document.getElementById('kpiPendapatan')?.innerText || ''],
+        ['Biaya', document.getElementById('kpiBiaya')?.innerText || ''],
+        ['Laba Bersih', document.getElementById('kpiLabaBersih')?.innerText || ''],
+        ['Total Kas & Bank', document.getElementById('kpiTotalKas')?.innerText || '']
+    ]);
     XLSX.utils.book_append_sheet(wb, ws2, "Ringkasan");
-    XLSX.writeFile(wb, 'jurnal_'+new Date().toISOString().slice(0,10)+'.xlsx');
+    XLSX.writeFile(wb, 'jurnal_' + reportTodayWita + '.xlsx');
 }
 </script>

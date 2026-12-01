@@ -261,7 +261,7 @@
                                 <td class="text-center">
                                     <% if (p.is_paid) { %>
                                         <span class="badge bg-success">✅ Lunas</span>
-                                        <br><small class="text-muted" style="font-size: 10px;"><%= new Date(p.paid_record.paid_at).toLocaleDateString('id-ID') %></small>
+                                        <br><small class="text-muted" style="font-size: 10px;"><%= typeof formatWitaDate === 'function' ? formatWitaDate(p.paid_record.paid_at) : new Date(p.paid_record.paid_at).toLocaleDateString('id-ID', { timeZone: 'Asia/Makassar' }) %></small>
                                     <% } else { %>
                                         <span class="badge bg-warning text-dark">⏳ Belum Bayar</span>
                                     <% } %>
@@ -439,7 +439,7 @@
                             <td class="text-end"><small>Rp <%= Number(c.rate || 0).toLocaleString('id-ID') %></small></td>
                             <td class="text-end fw-bold text-success">Rp <%= Number(c.total_commission || 0).toLocaleString('id-ID') %></td>
                             <td class="text-end">
-                                <form action="/komisi/konten/delete" method="POST" class="d-inline" onsubmit="return confirm('Hapus komisi konten <%= c.worker_name %> (Rp <%= Number(c.total_commission || 0).toLocaleString('id-ID') %>)?')">
+                                <form action="/komisi/konten/delete" method="POST" class="d-inline" data-confirm="Hapus komisi konten <%= c.worker_name %> (Rp <%= Number(c.total_commission || 0).toLocaleString('id-ID') %>)?" onsubmit="return confirm(this.dataset.confirm)">
                                     <input type="hidden" name="id" value="<%= c.id %>">
                                     <input type="hidden" name="from" value="<%= from %>">
                                     <input type="hidden" name="to" value="<%= to %>">
@@ -559,7 +559,7 @@
                         <% } %>
                         <% trxDetails.forEach(t => { %>
                         <tr>
-                            <td><small><%= new Date(t.date).toLocaleString('id-ID') %></small></td>
+                            <td><small><%= typeof formatWitaDate === 'function' ? formatWitaDate(t.date, true) : new Date(t.date).toLocaleString('id-ID', { timeZone: 'Asia/Makassar' }) %></small></td>
                             <td>
                                 <span class="badge bg-light text-dark border"><%= t.worker_name %></span>
                             </td>

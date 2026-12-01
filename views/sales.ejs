@@ -12,7 +12,7 @@
 
 <div class="row">
     <div class="col-md-5">
-        <div class="card shadow-sm mb-4">
+        <div class="card shadow-sm mb-4" id="salesFormCard">
             <div class="card-header bg-success text-white">Input Transaksi Baru</div>
             <div class="card-body">
                 <form action="/sales" method="POST" enctype="multipart/form-data" onsubmit="return validatePenjualan(this)">
@@ -185,7 +185,7 @@
                                             <span>📷 Kamera</span>
                                         </button>
                                     </div>
-                                    <input type="file" id="fallbackKameraPromo" class="d-none" accept="image/*" capture="environment" onchange="previewPromoGrab(this)">
+                                    <input type="file" name="promo_photo_fallback" id="fallbackKameraPromo" class="d-none" accept="image/*" capture="environment" onchange="previewPromoGrab(this)">
 
                                     <div id="previewPromoDisplay" class="mt-2 text-center" style="display:none;">
                                         <img id="previewPromoImg" src="" alt="Bukti Grab" style="max-width:100%; max-height:160px; border:1px solid #198754; border-radius:6px; object-fit:contain;">
@@ -415,6 +415,7 @@ function handlePromoGrabChange() {
 function previewPromoGrab(input){
     const wrap = document.getElementById('previewPromoDisplay');
     const img = document.getElementById('previewPromoImg');
+    const promoPhotoInput = document.getElementById('promoPhotoInput');
     if(input.files && input.files[0]){
         const f = input.files[0];
         if(f.size > 4*1024*1024){
@@ -428,6 +429,13 @@ function previewPromoGrab(input){
             input.value = '';
             wrap.style.display = 'none';
             return;
+        }
+        if (input.id === 'fallbackKameraPromo' && promoPhotoInput && window.DataTransfer) {
+            try {
+                const dt = new DataTransfer();
+                dt.items.add(f);
+                promoPhotoInput.files = dt.files;
+            } catch(e) {}
         }
         const reader = new FileReader();
         reader.onload = e => {
@@ -1038,7 +1046,10 @@ function validatePenjualan(form){
     const promoToggle = document.getElementById('promoGrabToggle');
     if (promoToggle && promoToggle.checked) {
         const promoInput = document.getElementById('promoPhotoInput');
-        if (!promoInput || !promoInput.files || promoInput.files.length === 0) {
+        const promoFb = document.getElementById('fallbackKameraPromo');
+        const hasPromoFile = (promoInput && promoInput.files && promoInput.files.length > 0)
+            || (promoFb && promoFb.files && promoFb.files.length > 0);
+        if (!hasPromoFile) {
             alert('Validasi gagal: Transaksi Promo Driver Grab WAJIB melampirkan foto bukti (layar aplikasi Grab Driver aktif / motor bersama atribut Grab)!');
             return false;
         }
@@ -1051,7 +1062,10 @@ function validatePenjualan(form){
         const isQris = (opt && opt.getAttribute('data-type') === 'QRIS') || (sel.value && sel.value.toLowerCase().includes('qris'));
         if (isQris) {
             const photoInput = document.getElementById('photoQris');
-            if (!photoInput || !photoInput.files || photoInput.files.length === 0) {
+            const photoFb = document.getElementById('fallbackKameraQris');
+            const hasQrisFile = (photoInput && photoInput.files && photoInput.files.length > 0)
+                || (photoFb && photoFb.files && photoFb.files.length > 0);
+            if (!hasQrisFile) {
                 alert('Validasi gagal: Transaksi QRIS WAJIB melampirkan foto bukti pembayaran (dari Galeri atau Kamera)!');
                 return false;
             }
@@ -1073,7 +1087,7 @@ function renderOfflineBanner() {
             banner.id = 'offlineBanner';
             banner.className = 'alert alert-warning py-2 mt-3 mb-0';
             banner.innerHTML = `<strong>Mode Offline:</strong> Ada <span id="offlineCount"></span> transaksi belum tersinkronisasi. Akan dikirim otomatis saat online. <button class="btn btn-sm btn-outline-dark ms-2" type="button" onclick="syncOfflineSales(true)">Sync Manual</button>`;
-            const formCard = document.querySelector('.col-md-4 .card');
+            const formCard = document.getElementById('salesFormCard');
             if(formCard) formCard.parentNode.insertBefore(banner, formCard.nextSibling);
         }
         document.getElementById('offlineCount').textContent = pending.length;
@@ -1104,12 +1118,20 @@ async function syncOfflineSales(manual = false) {
                 body: fd,
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
             });
-            if (res.ok || res.status === 400 || res.redirected) {
+            const finalUrl = res.url || '';
+            if (finalUrl.includes('/login')) {
+                if (manual) alert('Sesi login kasir telah berakhir. Silakan login ulang agar transaksi offline dapat disinkronkan (data offline tetap aman).');
+                break;
+            }
+            if (res.ok && finalUrl.includes('/receipt/')) {
                 pending.splice(i, 1);
                 i--;
                 successCount++;
                 localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
                 renderOfflineBanner();
+            } else if (res.status >= 400 && res.status < 500) {
+                const errText = await res.text().catch(() => '');
+                if (manual) alert('Transaksi offline tidak dapat dikirim otomatis (' + res.status + '): ' + errText.replace(/<[^>]*>/g, '').slice(0, 140));
             }
         } catch (e) {
             break; 
@@ -1145,11 +1167,21 @@ document.addEventListener('DOMContentLoaded', () => {
         salesForm.addEventListener('submit', function(e) {
             if (!navigator.onLine) {
                 e.preventDefault();
+                const selAcc = salesForm.akun_kas;
+                const optAcc = selAcc && selAcc.options ? selAcc.options[selAcc.selectedIndex] : null;
+                const isQrisOff = (optAcc && optAcc.getAttribute('data-type') === 'QRIS') || (selAcc && selAcc.value && selAcc.value.toLowerCase().includes('qris'));
+                const promoChk = document.getElementById('promoGrabToggle');
+                if (isQrisOff || (promoChk && promoChk.checked)) {
+                    alert('Transaksi dengan lampiran foto (QRIS / Promo Grab) memerlukan koneksi internet karena foto tidak dapat diantrekan offline.');
+                    return;
+                }
                 let formData = new FormData(salesForm);
                 let data = {};
                 for (let key of formData.keys()) {
-                    let vals = formData.getAll(key);
-                    data[key] = vals.length > 1 ? vals : vals[0];
+                    const vals = formData.getAll(key).filter(v => !(v instanceof File));
+                    if (vals.length > 0) {
+                        data[key] = vals.length > 1 ? vals : vals[0];
+                    }
                 }
                 
                 let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
@@ -1157,6 +1189,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
                 
                 salesForm.reset();
+                setMotorCount(1);
+                toggleQrisProof();
                 const priceEl = document.getElementById('price');
                 if (priceEl) priceEl.value = '';
                 const lc = document.getElementById('layananCount');
