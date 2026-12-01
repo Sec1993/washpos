@@ -98,7 +98,7 @@
                         <label class="form-label small">Ke Akun</label>
                         <select name="to_kas" class="form-select form-select-sm" required>
                             <% accounts.forEach(a=>{ %>
-                                <option value="<%= a.name %>" <%= a.name==='Kas Kecil'?'selected':'' %>><%= a.name %> — <%= a.type %></option>
+                                <option value="<%= a.name %>" <%= a.name==='Kas Kecil'?'selected':'' %>><%= a.name %> — <%= a.type %> — Rp <%= (saldoMap[a.name]||0).toLocaleString('id-ID') %></option>
                             <% }) %>
                         </select>
                     </div>

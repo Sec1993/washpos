@@ -24,7 +24,7 @@
                             <label class="form-label">Bayar Dari Akun</label>
                             <select name="akun_kas" class="form-select" required>
                                 <% accounts.forEach(a=>{ %>
-                                    <option value="<%= a.name %>" <%= a.name==='Kas Kecil'?'selected':'' %>><%= a.name %> — <%= a.type %></option>
+                                    <option value="<%= a.name %>" <%= a.name==='Kas Kecil'?'selected':'' %>><%= a.name %> — <%= a.type %> — Rp <%= Number(a.saldo || 0).toLocaleString('id-ID') %></option>
                                 <% }) %>
                             </select>
                             <small class="text-muted">Pilih akun Kas/Bank/QRIS. Kelola di <a href="/akun">Akun</a>.</small>

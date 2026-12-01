@@ -252,6 +252,28 @@ async function getAccountSaldo(dbOrTx, accountName) {
     return row ? Number(row.saldo || 0) : 0;
 }
 
+/**
+ * Ambil daftar akun beserta saldo terkini dari jurnal (menggabungkan 'Kas' lama ke 'Kas Kecil').
+ */
+async function getAccountsWithSaldo(dbOrTx = db, orderSql = 'id ASC') {
+    const queryAll = (dbOrTx && dbOrTx._isTx)
+        ? (sql, params) => dbOrTx.all(sql, params)
+        : (sql, params) => new Promise((resolve, reject) => dbOrTx.all(sql, params, (e, r) => (e ? reject(e) : resolve(r || []))));
+    const allowedOrder = orderSql === 'type, name ASC' ? 'type, name ASC' : 'id ASC';
+    const [accRows, journalRows] = await Promise.all([
+        queryAll(`SELECT * FROM accounts ORDER BY ${allowedOrder}`, []),
+        queryAll("SELECT account_type, COALESCE(SUM(debit - credit), 0) AS saldo FROM journals GROUP BY account_type", [])
+    ]);
+    const saldoMap = {};
+    journalRows.forEach(r => { saldoMap[r.account_type] = Number(r.saldo || 0); });
+    if (Object.prototype.hasOwnProperty.call(saldoMap, 'Kas')) {
+        saldoMap['Kas Kecil'] = (saldoMap['Kas Kecil'] || 0) + saldoMap['Kas'];
+        delete saldoMap['Kas'];
+    }
+    const accounts = accRows.map(a => ({ ...a, saldo: saldoMap[a.name] || 0 }));
+    return { accounts, saldoMap };
+}
+
 const UNIT_COUNT_SQL = "COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0)";
 const ADDON_SERVICE_RE = /(poles|coating|helm|wax|jamur|vakum|salon|tambahan)/i;
 function isMainWashService(name, svcObj = null) {
@@ -1245,7 +1267,7 @@ app.get('/expenses', requireAdminOrOwner, (req, res) => {
     const whereClause = where.length ? "WHERE " + where.join(" AND ") : "";
     db.all("SELECT * FROM expense_categories ORDER BY name ASC", (err, categories) => {
         db.all("SELECT * FROM inventory ORDER BY name ASC", (err, inventory) => {
-            db.all("SELECT * FROM accounts ORDER BY type, name ASC", (err, accounts) => {
+            getAccountsWithSaldo(db, 'type, name ASC').then(({ accounts }) => {
                 db.get(`SELECT COUNT(*) as total FROM expenses ${whereClause}`, params, (err, row) => {
                     const total = row ? row.total : 0;
                     const totalPages = Math.max(1, Math.ceil(total / limitNum));
@@ -1253,10 +1275,10 @@ app.get('/expenses', requireAdminOrOwner, (req, res) => {
                     const offset = (safePage - 1) * limitNum;
                     db.all(`SELECT * FROM expenses ${whereClause} ORDER BY id DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (err, expenses) => {
                         res.render('expenses', { expenses, categories, inventory, accounts, total, totalPages, currentPage: safePage, limit: limitNum, query: { from: from||'', to: to||'', search: search||'' } });
+                    });
                 });
-            });
+            }).catch(() => res.status(500).send('DB error'));
         });
-    });
     });
 });
 
@@ -2708,19 +2730,16 @@ function isCoreSystemAccount(name) {
     return ['kas kecil', 'qris'].includes(String(name || '').trim().toLowerCase());
 }
 
-app.get('/akun', requireOwner, (req, res) => {
-    db.all("SELECT * FROM accounts ORDER BY type, name ASC", (err, accounts)=>{
-        if (err) return res.status(500).send('DB error');
-        db.all("SELECT account_type, SUM(debit - credit) as saldo FROM journals GROUP BY account_type", (e, rows)=>{
-            const saldoMap={};
-            (rows||[]).forEach(r=> saldoMap[r.account_type]=r.saldo);
-            if(saldoMap['Kas']) { saldoMap['Kas Kecil']=(saldoMap['Kas Kecil']||0)+saldoMap['Kas']; delete saldoMap['Kas']; }
-            db.all("SELECT * FROM journals WHERE (description LIKE 'Transfer %' OR (description LIKE 'Setor Modal %' AND account_type != 'Modal')) ORDER BY datetime(date) DESC, id DESC LIMIT 50", (e, history)=>{
-                const todayWita = getWitaTime().toISOString().slice(0, 10);
-                res.render('akun', { accounts, saldoMap, history: history||[], todayWita });
-            });
+app.get('/akun', requireOwner, async (req, res) => {
+    try {
+        const { accounts, saldoMap } = await getAccountsWithSaldo(db, 'type, name ASC');
+        db.all("SELECT * FROM journals WHERE (description LIKE 'Transfer %' OR (description LIKE 'Setor Modal %' AND account_type != 'Modal')) ORDER BY datetime(date) DESC, id DESC LIMIT 50", (e, history)=>{
+            const todayWita = getWitaTime().toISOString().slice(0, 10);
+            res.render('akun', { accounts, saldoMap, history: history||[], todayWita });
         });
-    });
+    } catch (err) {
+        return res.status(500).send('DB error');
+    }
 });
 
 app.post('/akun/tambah', requireOwner, (req, res) => {
@@ -3209,11 +3228,15 @@ app.get('/komisi', requireOwner, async (req, res) => {
                             grandTotalGajiBersih += p.total_gaji;
                         });
 
-                        // 5. Ambil data akun kas untuk pilihan pembayaran gaji
-                        db.all("SELECT name FROM accounts ORDER BY id ASC", (errAcc, accounts) => {
-                            const accountList = (accounts && accounts.length > 0) 
-                                ? accounts.map(a => a.name) 
-                                : ['Kas Kecil (Outlet)', 'Kas Besar', 'Bank'];
+                        // 5. Ambil data akun kas beserta saldo terkini untuk pilihan pembayaran gaji
+                        getAccountsWithSaldo(db, 'id ASC').then(({ accounts: accRows, saldoMap }) => {
+                            const accountOptions = (accRows && accRows.length > 0)
+                                ? accRows
+                                : [
+                                    { name: 'Kas Kecil', type: 'Kas', saldo: saldoMap['Kas Kecil'] || 0 },
+                                    { name: 'Kas Besar', type: 'Kas', saldo: saldoMap['Kas Besar'] || 0 }
+                                ];
+                            const accountList = accountOptions.map(a => a.name);
 
                             // 6. Ambil rincian transaksi cuci untuk tab detail (dari sale_commissions)
                             const detailSql = `
@@ -3235,6 +3258,8 @@ app.get('/komisi', requireOwner, async (req, res) => {
                                     trxDetails: trxDetails || [],
                                     contentRows: contentList,
                                     accounts: accountList,
+                                    accountOptions,
+                                    accountSaldoMap: saldoMap,
                                     from,
                                     to,
                                     activeTab,
@@ -3265,7 +3290,7 @@ app.get('/komisi', requireOwner, async (req, res) => {
                                         : (req.query.konten_saved ? 'Komisi upload konten berhasil ditambahkan ke rekap & slip gaji!' : (req.query.msg || null))
                                 });
                             });
-                        });
+                        }).catch(errAcc => res.status(500).send('DB error'));
                     });
                 });
             });

@@ -654,11 +654,20 @@
 
                     <div class="mb-3">
                         <label class="form-label fw-bold small">Dibayarkan dari Akun Kas:</label>
-                        <select name="akun_kas" class="form-select form-select-sm" required>
-                            <% (typeof accounts !== 'undefined' ? accounts : []).forEach(acc => { %>
-                                <option value="<%= acc %>"><%= acc %></option>
+                        <%
+                            const _payAccList = (typeof accountOptions !== 'undefined' && Array.isArray(accountOptions))
+                                ? accountOptions
+                                : (typeof accounts !== 'undefined' ? accounts : []).map(a => ({
+                                    name: typeof a === 'string' ? a : a.name,
+                                    saldo: typeof a === 'string' ? ((typeof accountSaldoMap !== 'undefined' && accountSaldoMap[a]) || 0) : (a.saldo || 0)
+                                }));
+                        %>
+                        <select name="akun_kas" id="payAkunKasSelect" class="form-select form-select-sm" required onchange="updatePaySaldoHint()">
+                            <% _payAccList.forEach(acc => { %>
+                                <option value="<%= acc.name %>" data-saldo="<%= Number(acc.saldo || 0) %>"><%= acc.name %> — Rp <%= Number(acc.saldo || 0).toLocaleString('id-ID') %></option>
                             <% }) %>
                         </select>
+                        <div id="payAkunSaldoHint" class="small mt-1 fw-semibold"></div>
                         <small class="text-muted" style="font-size: 11px;">Otomatis memotong saldo kas akun yang dipilih dan dicatat ke Pengeluaran (Beban Gaji).</small>
                     </div>
 
@@ -789,6 +798,25 @@ function hitungTotalGajiModal() {
 
     document.getElementById('displayTotalGajiNet').textContent = 'Rp ' + totalNet.toLocaleString('id-ID');
     document.getElementById('payTotalPaid').value = totalNet;
+    updatePaySaldoHint();
+}
+
+function updatePaySaldoHint() {
+    const sel = document.getElementById('payAkunKasSelect');
+    const hint = document.getElementById('payAkunSaldoHint');
+    if (!sel || !hint) return;
+    const opt = sel.options[sel.selectedIndex];
+    if (!opt) { hint.textContent = ''; return; }
+    const saldo = Number(opt.getAttribute('data-saldo') || 0);
+    const totalNet = Number(document.getElementById('payTotalPaid').value || 0);
+    if (totalNet > 0 && saldo < totalNet) {
+        const kurang = totalNet - saldo;
+        hint.className = 'small mt-1 fw-semibold text-danger';
+        hint.textContent = '⚠️ Saldo ' + opt.value + ': Rp ' + saldo.toLocaleString('id-ID') + ' (kurang Rp ' + kurang.toLocaleString('id-ID') + ' — pilih akun lain atau transfer kas dulu)';
+    } else {
+        hint.className = 'small mt-1 fw-semibold text-success';
+        hint.textContent = '✅ Saldo tersedia di ' + opt.value + ': Rp ' + saldo.toLocaleString('id-ID');
+    }
 }
 
 function kirimWaGaji(p, fromDate, toDate) {
