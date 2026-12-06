@@ -199,7 +199,7 @@
                 f.addEventListener('submit', (e)=>{
                     if (e.defaultPrevented) return;
                     const btn=f.querySelector('button[type=submit]');
-                    if(btn){ btn.dataset.orig=btn.innerHTML; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Memproses...'; btn.disabled=true; setTimeout(()=>{btn.disabled=false; btn.innerHTML=btn.dataset.orig;}, 4000); }
+                    if(btn){ btn.dataset.orig=btn.innerHTML; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Memproses...'; btn.disabled=true; setTimeout(()=>{btn.disabled=false; btn.innerHTML=btn.dataset.orig;}, 20000); }
                 });
             });
             // empty state sudah di tiap view, toast untuk flash

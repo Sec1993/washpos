@@ -184,7 +184,8 @@ db.serialize(() => {
         commission REAL DEFAULT 0,
         discount REAL DEFAULT 0,
         promo_name TEXT,
-        promo_photo TEXT
+        promo_photo TEXT,
+        client_tx_id TEXT
     )`, () => {
         db.run("ALTER TABLE sales ADD COLUMN motor_name TEXT DEFAULT ''", (e) => {
             if (!e) console.log("Added motor_name column to sales");
@@ -217,6 +218,10 @@ db.serialize(() => {
         });
         db.run("ALTER TABLE sales ADD COLUMN promo_photo TEXT", (e) => {
             if (!e) console.log("Added promo_photo column to sales");
+        });
+        db.run("ALTER TABLE sales ADD COLUMN client_tx_id TEXT", (e) => {
+            if (!e) console.log("Added client_tx_id column to sales");
+            db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_tx_id ON sales(client_tx_id) WHERE client_tx_id IS NOT NULL");
         });
     });
 

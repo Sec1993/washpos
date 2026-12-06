@@ -1083,15 +1083,40 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             try {
                 const txDate = getCurrentUtcSqlTimestamp();
                 const phoneNum = String(req.body.phone || '').trim();
+                const clientTxId = (req.body.client_tx_id && typeof req.body.client_tx_id === 'string')
+                    ? req.body.client_tx_id.trim().slice(0, 80) || null
+                    : null;
                 const layananDesc = serviceNames.length > 1 ? `(${serviceNames.join(' + ')})` : serviceNames[0];
                 const promoDesc = discount > 0 ? ` [${promoName} -Rp ${discount.toLocaleString('id-ID')}]` : '';
                 const journalDesc = `Pendapatan Jasa Cuci - Plat: ${license_plate} ${layananDesc}${promoDesc} → ${kasAkun}`;
 
-                const saleId = await db.runTransaction(async (tx) => {
+                const txResult = await db.runTransaction(async (tx) => {
+                    if (clientTxId) {
+                        const existingByTx = await tx.get("SELECT id FROM sales WHERE client_tx_id = ? LIMIT 1", [clientTxId]);
+                        if (existingByTx) {
+                            return { id: existingByTx.id, deduplicated: true };
+                        }
+                    }
+                    const recentDup = await tx.get(
+                        `SELECT id FROM sales
+                         WHERE LOWER(TRIM(customer_name)) = LOWER(TRIM(?))
+                           AND UPPER(TRIM(license_plate)) = UPPER(TRIM(?))
+                           AND COALESCE(service_name, '') = ?
+                           AND ABS(COALESCE(price, 0) - ?) < 0.01
+                           AND COALESCE(worker_name, '') = ?
+                           AND COALESCE(akun_kas, 'Kas Kecil') = ?
+                           AND ABS(strftime('%s', ?) - strftime('%s', date)) <= 15
+                         ORDER BY id DESC LIMIT 1`,
+                        [customer_name, license_plate, service_name, salePrice, finalWorkerName, kasAkun, txDate]
+                    );
+                    if (recentDup) {
+                        return { id: recentDup.id, deduplicated: true };
+                    }
+
                     const saleRes = await tx.run(
-                        `INSERT INTO sales (customer_name, license_plate, motor_name, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, date) 
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                        [customer_name, license_plate, finalMotorName, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, txDate]
+                        `INSERT INTO sales (customer_name, license_plate, motor_name, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, client_tx_id, date) 
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [customer_name, license_plate, finalMotorName, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, clientTxId, txDate]
                     );
                     const newSaleId = saleRes.lastID;
 
@@ -1146,11 +1171,17 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                         amount: salePrice
                     });
 
-                    return newSaleId;
+                    return { id: newSaleId, deduplicated: false };
                 });
 
+                if (txResult.deduplicated) {
+                    cleanupFiles();
+                    console.log(`[POST /sales] Duplikat dicegah -> redirect ke /receipt/${txResult.id}`);
+                    return res.redirect('/receipt/' + txResult.id);
+                }
+
                 try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Sales] uploadDbNow error:', e.message); }
-                res.redirect('/receipt/' + saleId);
+                res.redirect('/receipt/' + txResult.id);
             } catch (err) {
                 console.error('[POST /sales transaction error]', err);
                 cleanupFiles();
@@ -1158,6 +1189,59 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             }
         });
     });
+});
+
+// Hapus / batalkan transaksi penjualan (Khusus Owner - aman dengan jurnal reversal)
+app.post('/sales/delete', requireOwner, async (req, res) => {
+    const saleId = parseInt(req.body.id, 10);
+    if (!saleId || isNaN(saleId)) {
+        return res.status(400).send('Validasi gagal: ID transaksi tidak valid. <a href="/sales">Kembali</a>');
+    }
+    try {
+        const deletedSale = await db.runTransaction(async (tx) => {
+            const sale = await tx.get("SELECT * FROM sales WHERE id = ?", [saleId]);
+            if (!sale) {
+                const errNotFound = new Error('Transaksi penjualan tidak ditemukan.');
+                errNotFound.statusCode = 404;
+                throw errNotFound;
+            }
+            const amount = Number(sale.price || 0);
+            const revAkun = (sale.akun_kas && String(sale.akun_kas).trim()) ? String(sale.akun_kas).trim() : 'Kas Kecil';
+            if (amount > 0) {
+                await recordDoubleEntryJournal(tx, {
+                    date: getCurrentUtcSqlTimestamp(),
+                    description: `Pembatalan/Hapus Duplikat Penjualan #${sale.id} - Plat: ${sale.license_plate || '-'} (${sale.service_name || '-'}) → ${revAkun}`,
+                    debitAccount: 'Pendapatan',
+                    creditAccount: revAkun,
+                    amount
+                });
+            }
+            await tx.run("DELETE FROM sale_commissions WHERE sale_id = ?", [sale.id]);
+            await tx.run("DELETE FROM sales WHERE id = ?", [sale.id]);
+            return sale;
+        });
+
+        for (const photoPath of [deletedSale.photo, deletedSale.promo_photo]) {
+            if (photoPath && String(photoPath).startsWith('/uploads/')) {
+                const stillUsed = await new Promise(resolve => {
+                    db.get("SELECT id FROM sales WHERE photo = ? OR promo_photo = ? LIMIT 1", [photoPath, photoPath], (e, row) => resolve(Boolean(row)));
+                });
+                if (!stillUsed) {
+                    const localPath = path.join(__dirname, 'data', 'uploads', path.basename(photoPath));
+                    try { if (fs.existsSync(localPath)) fs.unlinkSync(localPath); } catch (_) {}
+                }
+            }
+        }
+
+        try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Sales Delete] uploadDbNow error:', e.message); }
+        res.redirect('/sales?success=' + encodeURIComponent(`Transaksi #${deletedSale.id} (${deletedSale.license_plate}) berhasil dihapus & saldo dikoreksi.`));
+    } catch (err) {
+        if (err && err.statusCode === 404) {
+            return res.status(404).send(`${err.message} <a href="/sales">Kembali</a>`);
+        }
+        console.error('[POST /sales/delete error]', err);
+        return res.status(500).send('Gagal menghapus transaksi penjualan: ' + err.message + ' <a href="/sales">Kembali</a>');
+    }
 });
 
 // Route - Receipt

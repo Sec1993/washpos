@@ -16,6 +16,7 @@
             <div class="card-header bg-success text-white">Input Transaksi Baru</div>
             <div class="card-body">
                 <form action="/sales" method="POST" enctype="multipart/form-data" onsubmit="return validatePenjualan(this)">
+                    <input type="hidden" name="client_tx_id" id="clientTxId" value="">
                     <!-- Mode Transaksi Jumlah Motor -->
                     <div class="mb-3">
                         <div class="d-flex justify-content-between align-items-center mb-1">
@@ -343,7 +344,15 @@
                                     <% } %>
                                 </td>
                                 <td>
-                                    <a href="/receipt/<%= s.id %>" class="btn btn-sm btn-outline-info">Struk</a>
+                                    <div class="d-flex gap-1 flex-wrap">
+                                        <a href="/receipt/<%= s.id %>" class="btn btn-sm btn-outline-info">Struk</a>
+                                        <% if (typeof user !== 'undefined' && user && user.role === 'owner') { %>
+                                            <form action="/sales/delete" method="POST" class="d-inline" data-confirm="Hapus / batalkan transaksi #<%= s.id %> (<%= s.license_plate %> - Rp <%= Number(s.price || 0).toLocaleString('id-ID') %>)? Saldo kas, komisi, dan pendapatan akan dikoreksi." onsubmit="return confirm(this.dataset.confirm)">
+                                                <input type="hidden" name="id" value="<%= s.id %>">
+                                                <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
+                                            </form>
+                                        <% } %>
+                                    </div>
                                 </td>
                             </tr>
                             <% }) %>
@@ -1075,8 +1084,21 @@ function validatePenjualan(form){
     return validateRupiahForm(form);
 }
 
-// PWA Offline Logic
+// PWA Offline & Anti-Duplikat Logic
 const OFFLINE_KEY = 'washpos_offline_sales';
+let isSyncingOffline = false;
+
+function generateClientTxId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+    }
+    return 'tx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function refreshClientTxId() {
+    const el = document.getElementById('clientTxId');
+    if (el) el.value = generateClientTxId();
+}
 
 function renderOfflineBanner() {
     let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
@@ -1097,45 +1119,55 @@ function renderOfflineBanner() {
 }
 
 async function syncOfflineSales(manual = false) {
+    if (isSyncingOffline) return;
     if (!navigator.onLine) {
         if (manual) alert("Masih tidak ada koneksi internet.");
         return;
     }
     let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
     if (pending.length === 0) return;
-    
+
+    isSyncingOffline = true;
     let successCount = 0;
-    for (let i = 0; i < pending.length; i++) {
-        let p = pending[i];
-        let fd = new URLSearchParams();
-        for (let k in p) {
-            if (Array.isArray(p[k])) p[k].forEach(v => fd.append(k, v));
-            else fd.append(k, p[k]);
-        }
-        try {
-            let res = await fetch('/sales', {
-                method: 'POST',
-                body: fd,
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-            });
-            const finalUrl = res.url || '';
-            if (finalUrl.includes('/login')) {
-                if (manual) alert('Sesi login kasir telah berakhir. Silakan login ulang agar transaksi offline dapat disinkronkan (data offline tetap aman).');
-                break;
-            }
-            if (res.ok && finalUrl.includes('/receipt/')) {
-                pending.splice(i, 1);
-                i--;
-                successCount++;
+    try {
+        for (let i = 0; i < pending.length; i++) {
+            let p = pending[i];
+            if (!p.client_tx_id) {
+                p.client_tx_id = generateClientTxId();
                 localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
-                renderOfflineBanner();
-            } else if (res.status >= 400 && res.status < 500) {
-                const errText = await res.text().catch(() => '');
-                if (manual) alert('Transaksi offline tidak dapat dikirim otomatis (' + res.status + '): ' + errText.replace(/<[^>]*>/g, '').slice(0, 140));
             }
-        } catch (e) {
-            break; 
+            let fd = new URLSearchParams();
+            for (let k in p) {
+                if (Array.isArray(p[k])) p[k].forEach(v => fd.append(k, v));
+                else fd.append(k, p[k]);
+            }
+            try {
+                let res = await fetch('/sales', {
+                    method: 'POST',
+                    body: fd,
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+                });
+                const finalUrl = res.url || '';
+                if (finalUrl.includes('/login')) {
+                    if (manual) alert('Sesi login kasir telah berakhir. Silakan login ulang agar transaksi offline dapat disinkronkan (data offline tetap aman).');
+                    break;
+                }
+                if (res.ok && finalUrl.includes('/receipt/')) {
+                    pending.splice(i, 1);
+                    i--;
+                    successCount++;
+                    localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
+                    renderOfflineBanner();
+                } else if (res.status >= 400 && res.status < 500) {
+                    const errText = await res.text().catch(() => '');
+                    if (manual) alert('Transaksi offline tidak dapat dikirim otomatis (' + res.status + '): ' + errText.replace(/<[^>]*>/g, '').slice(0, 140));
+                }
+            } catch (e) {
+                break; 
+            }
         }
+    } finally {
+        isSyncingOffline = false;
     }
     if (successCount > 0) {
         showToast(`${successCount} transaksi offline berhasil disinkronkan!`);
@@ -1144,7 +1176,20 @@ async function syncOfflineSales(manual = false) {
 }
 
 window.addEventListener('online', () => syncOfflineSales(false));
+window.addEventListener('pageshow', () => {
+    const sf = document.querySelector('form[action="/sales"][method="POST"]');
+    if (sf) {
+        sf.dataset.submitting = '0';
+        const btn = sf.querySelector('button[type=submit]');
+        if (btn && btn.dataset.orig) {
+            btn.disabled = false;
+            btn.innerHTML = btn.dataset.orig;
+        }
+    }
+    refreshClientTxId();
+});
 document.addEventListener('DOMContentLoaded', () => {
+    refreshClientTxId();
     setMotorCount(1);
     toggleQrisProof();
     const modalEl = document.getElementById('modalKameraQris');
@@ -1165,6 +1210,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const salesForm = document.querySelector('form[action="/sales"][method="POST"]');
     if (salesForm) {
         salesForm.addEventListener('submit', function(e) {
+            if (e.defaultPrevented) return;
             if (!navigator.onLine) {
                 e.preventDefault();
                 const selAcc = salesForm.akun_kas;
@@ -1183,12 +1229,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         data[key] = vals.length > 1 ? vals : vals[0];
                     }
                 }
+                if (!data.client_tx_id) data.client_tx_id = generateClientTxId();
                 
                 let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
                 pending.push(data);
                 localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
                 
                 salesForm.reset();
+                refreshClientTxId();
                 setMotorCount(1);
                 toggleQrisProof();
                 const priceEl = document.getElementById('price');
@@ -1200,12 +1248,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 renderOfflineBanner();
                 
                 setTimeout(() => {
+                    salesForm.dataset.submitting = '0';
                     const btn = salesForm.querySelector('button[type=submit]');
                     if(btn && btn.dataset.orig){
                         btn.disabled = false;
                         btn.innerHTML = btn.dataset.orig;
                     }
                 }, 100);
+            } else {
+                if (salesForm.dataset.submitting === '1') {
+                    e.preventDefault();
+                    return;
+                }
+                const txEl = document.getElementById('clientTxId');
+                if (txEl && !txEl.value) txEl.value = generateClientTxId();
+                salesForm.dataset.submitting = '1';
             }
         });
     }
