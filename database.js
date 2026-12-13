@@ -185,6 +185,8 @@ db.serialize(() => {
         discount REAL DEFAULT 0,
         promo_name TEXT,
         promo_photo TEXT,
+        voucher_number INTEGER,
+        voucher_photo TEXT,
         client_tx_id TEXT
     )`, () => {
         db.run("ALTER TABLE sales ADD COLUMN motor_name TEXT DEFAULT ''", (e) => {
@@ -218,6 +220,12 @@ db.serialize(() => {
         });
         db.run("ALTER TABLE sales ADD COLUMN promo_photo TEXT", (e) => {
             if (!e) console.log("Added promo_photo column to sales");
+        });
+        db.run("ALTER TABLE sales ADD COLUMN voucher_number INTEGER", (e) => {
+            if (!e) console.log("Added voucher_number column to sales");
+        });
+        db.run("ALTER TABLE sales ADD COLUMN voucher_photo TEXT", (e) => {
+            if (!e) console.log("Added voucher_photo column to sales");
         });
         db.run("ALTER TABLE sales ADD COLUMN client_tx_id TEXT", (e) => {
             if (!e) console.log("Added client_tx_id column to sales");
@@ -350,6 +358,23 @@ db.serialize(() => {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
 
+    // 10b. Voucher Diskon Rp25.000 — nomor 1 s/d 100 (sekali pakai)
+    db.run(`CREATE TABLE IF NOT EXISTS vouchers (
+        number INTEGER PRIMARY KEY,
+        is_used INTEGER DEFAULT 0,
+        sale_id INTEGER,
+        used_at DATETIME,
+        photo TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_vouchers_used ON vouchers(is_used)`);
+    db.run(`WITH RECURSIVE seq(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT n + 1 FROM seq WHERE n < 100
+    )
+    INSERT OR IGNORE INTO vouchers (number) SELECT n FROM seq`);
+
     // 11. Settings table (Key-Value general store)
     db.run(`CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -370,6 +395,7 @@ db.serialize(() => {
             ['full_attendance_bonus', '150000'],
             ['full_attendance_bonus_enabled', '0'],
             ['admin_content_commission', '10000'],
+            ['voucher_commission', '4000'],
             ['late_fine_enabled', '1'],
             ['late_fine_start_date', '2026-12-01'],
             ['work_start_time', '07:30'],

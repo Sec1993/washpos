@@ -1,0 +1,140 @@
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+    <div>
+        <h4 class="mb-1">🎟️ Monitoring Voucher Diskon</h4>
+        <div class="text-muted small">Voucher nominal Rp <%= Number(voucherDiscount || 25000).toLocaleString('id-ID') %> • nomor 1 s/d 100 • sekali pakai • komisi pencuci flat Rp <%= Number(typeof voucherCommission !== 'undefined' ? voucherCommission : 4000).toLocaleString('id-ID') %></div>
+    </div>
+    <a href="/sales" class="btn btn-success btn-sm">+ Transaksi Baru</a>
+</div>
+
+<div class="row mb-3">
+    <div class="col-md-3 col-6 mb-2">
+        <div class="card text-bg-primary h-100"><div class="card-body py-2">
+            <div class="small">Total Voucher</div>
+            <div class="fs-4 fw-bold"><%= Number(stats.total || 0) %></div>
+        </div></div>
+    </div>
+    <div class="col-md-3 col-6 mb-2">
+        <div class="card text-bg-success h-100"><div class="card-body py-2">
+            <div class="small">Tersedia</div>
+            <div class="fs-4 fw-bold"><%= Number(stats.available || 0) %></div>
+        </div></div>
+    </div>
+    <div class="col-md-3 col-6 mb-2">
+        <div class="card text-bg-warning h-100"><div class="card-body py-2">
+            <div class="small">Sudah Dipakai</div>
+            <div class="fs-4 fw-bold"><%= Number(stats.used || 0) %></div>
+        </div></div>
+    </div>
+    <div class="col-md-3 col-6 mb-2">
+        <div class="card text-bg-dark h-100"><div class="card-body py-2">
+            <div class="small">Nilai Diskon Terpakai</div>
+            <div class="fs-5 fw-bold">Rp <%= (Number(stats.used || 0) * Number(voucherDiscount || 25000)).toLocaleString('id-ID') %></div>
+        </div></div>
+    </div>
+</div>
+
+<div class="card shadow-sm mb-3">
+    <div class="card-body">
+        <form method="GET" action="/voucher" class="row g-2 align-items-end">
+            <div class="col-md-4">
+                <label class="form-label small mb-1">Status</label>
+                <select name="status" class="form-select form-select-sm">
+                    <option value="" <%= query.status === '' ? 'selected' : '' %>>Semua Status</option>
+                    <option value="available" <%= query.status === 'available' ? 'selected' : '' %>>Tersedia</option>
+                    <option value="used" <%= query.status === 'used' ? 'selected' : '' %>>Sudah Dipakai</option>
+                </select>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small mb-1">Cari Nomor Voucher</label>
+                <input type="text" name="search" value="<%= query.search %>" class="form-control form-control-sm" placeholder="Contoh: 12">
+            </div>
+            <div class="col-md-4">
+                <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+                <a href="/voucher" class="btn btn-outline-secondary btn-sm">Reset</a>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card shadow-sm">
+    <div class="card-header bg-white d-flex justify-content-between align-items-center">
+        <strong>Daftar Voucher</strong>
+        <small class="text-muted"><%= vouchers.length %> data ditampilkan</small>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead class="table-light">
+                <tr>
+                    <th style="width:70px;">No.</th>
+                    <th>Status</th>
+                    <th>Transaksi</th>
+                    <th>Pelanggan / Plat</th>
+                    <th>Nilai</th>
+                    <th>Dipakai</th>
+                    <th>Foto</th>
+                </tr>
+            </thead>
+            <tbody>
+                <% if (vouchers.length === 0) { %>
+                    <tr><td colspan="7" class="text-center text-muted py-4">Tidak ada voucher sesuai filter.</td></tr>
+                <% } %>
+                <% vouchers.forEach(v => { const used = Number(v.is_used) === 1; %>
+                    <tr>
+                        <td><span class="badge <%= used ? 'bg-secondary' : 'bg-success' %> fs-6">#<%= v.number %></span></td>
+                        <td>
+                            <% if (used) { %>
+                                <span class="badge bg-warning text-dark">Sudah Dipakai</span>
+                            <% } else { %>
+                                <span class="badge bg-success">Tersedia</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (v.sale_id) { %>
+                                <a href="/receipt/<%= v.sale_id %>" class="fw-semibold text-decoration-none">#<%= v.sale_id %></a>
+                                <div class="small text-muted"><%= v.sale_service || '-' %></div>
+                            <% } else { %>
+                                <span class="text-muted">-</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (v.customer_name || v.license_plate) { %>
+                                <div><%= v.customer_name || '-' %></div>
+                                <div class="small text-muted"><%= v.license_plate || '-' %></div>
+                            <% } else { %>
+                                <span class="text-muted">-</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (v.sale_id) { %>
+                                <div class="small text-muted">Bayar: <strong>Rp <%= Number(v.sale_price || 0).toLocaleString('id-ID') %></strong></div>
+                                <% if (Number(v.sale_discount || 0) > 0) { %>
+                                    <div class="small text-warning">Diskon: -Rp <%= Number(v.sale_discount || 0).toLocaleString('id-ID') %></div>
+                                <% } %>
+                            <% } else { %>
+                                <span class="text-muted">Rp <%= Number(voucherDiscount || 25000).toLocaleString('id-ID') %></span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (v.used_at) { %>
+                                <div class="small"><%= typeof formatWitaDate === 'function' ? formatWitaDate(v.used_at, true) : v.used_at %></div>
+                            <% } else { %>
+                                <span class="text-muted">-</span>
+                            <% } %>
+                        </td>
+                        <td>
+                            <% if (v.photo) { %>
+                                <a href="<%= v.photo %>" target="_blank" class="btn btn-sm btn-outline-warning py-0 px-2">Lihat</a>
+                            <% } else { %>
+                                <span class="text-muted small">-</span>
+                            <% } %>
+                        </td>
+                    </tr>
+                <% }) %>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="alert alert-light border mt-3 small text-muted">
+    <strong>Catatan:</strong> Nomor voucher yang sudah dipakai tidak akan muncul lagi di pilihan kasir. Jika transaksi dihapus oleh Owner, nomor voucher otomatis kembali tersedia dan jurnal diskon ikut dibalik.
+</div>

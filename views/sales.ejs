@@ -199,6 +199,75 @@
                         </div>
                     </div>
 
+                    <!-- VOUCHER DISKON Rp25.000 (nomor 1-100, sekali pakai) -->
+                    <%
+                        const voucherList = (typeof vouchersAvailable !== 'undefined' && Array.isArray(vouchersAvailable)) ? vouchersAvailable : [];
+                        const voucherNominal = (typeof voucherDiscount !== 'undefined') ? voucherDiscount : 25000;
+                    %>
+                    <div class="card border-warning mb-3 shadow-sm" style="background:#fffaf0; border-left:4px solid #fd7e14 !important;">
+                        <div class="card-body py-2 px-3">
+                            <div class="d-flex align-items-center justify-content-between">
+                                <label class="form-check-label fw-bold text-dark d-flex align-items-center gap-2 mb-0" for="voucherToggle" style="cursor:pointer; font-size:13px;">
+                                    <span>🎟️ Voucher Diskon</span>
+                                    <span class="badge bg-warning text-dark">Rp <%= Number(voucherNominal).toLocaleString('id-ID') %></span>
+                                    <% if (voucherList.length === 0) { %><span class="badge bg-secondary">Habis</span><% } %>
+                                </label>
+                                <div class="form-check form-switch m-0 p-0">
+                                    <input class="form-check-input ms-2" type="checkbox" id="voucherToggle" name="is_voucher" value="1" onchange="handleVoucherChange()" style="cursor:pointer; width: 42px; height: 22px;" <%= voucherList.length === 0 ? 'disabled' : '' %>>
+                                </div>
+                            </div>
+
+                            <div id="voucherDetails" style="display:none; margin-top: 8px; border-top: 1px dashed #fd7e14; padding-top: 8px;">
+                                <div class="mb-2">
+                                    <label class="form-label fw-bold text-dark mb-1" style="font-size:12px;">Nomor Voucher <span class="text-danger">*</span></label>
+                                    <select name="voucher_number" id="voucherNumberSelect" class="form-select form-select-sm" onchange="updatePriceMulti()">
+                                        <option value="">-- Pilih nomor voucher (1-100) --</option>
+                                        <% voucherList.forEach(n => { %>
+                                            <option value="<%= n %>">Voucher #<%= n %></option>
+                                        <% }) %>
+                                    </select>
+                                    <small class="text-muted d-block mt-1" style="font-size:11px;">Nomor yang sudah dipakai tidak muncul di daftar. Voucher hanya bisa dipakai 1x.</small>
+                                </div>
+                                <div class="d-flex justify-content-between align-items-center small mb-2">
+                                    <span class="text-muted">Potongan Voucher:</span>
+                                    <strong class="text-danger fw-bold" id="voucherDiscountText">-Rp <%= Number(voucherNominal).toLocaleString('id-ID') %></strong>
+                                </div>
+                                <div class="alert alert-warning py-1 px-2 mb-2" style="font-size:11px;">
+                                    Jika total layanan di bawah Rp <%= Number(voucherNominal).toLocaleString('id-ID') %>, pelanggan cukup bayar <strong>Rp 0 (GRATIS)</strong>.
+                                </div>
+                                <div class="alert alert-light border py-1 px-2 mb-2" style="font-size:11px;">
+                                    💰 Komisi pencuci transaksi voucher: <strong>flat Rp <%= Number(typeof voucherCommission !== 'undefined' ? voucherCommission : 4000).toLocaleString('id-ID') %></strong> per layanan.
+                                </div>
+
+                                <div class="p-2 border border-warning rounded bg-white">
+                                    <label class="form-label fw-bold text-dark d-flex justify-content-between align-items-center mb-1" style="font-size:11px;">
+                                        <span>📸 Foto Voucher <span class="text-danger">*Wajib</span></span>
+                                        <small class="text-muted">(Maks 4MB)</small>
+                                    </label>
+                                    <small class="text-muted d-block mb-2" style="font-size:11px;">Foto fisik voucher yang diserahkan pelanggan (tampak nomor voucher).</small>
+
+                                    <div class="d-flex gap-2 mb-2">
+                                        <label class="btn btn-outline-warning btn-sm flex-fill mb-0" style="font-size:11px;">
+                                            <span>📁 Galeri</span>
+                                            <input type="file" name="voucher_photo" id="voucherPhotoInput" class="d-none" accept="image/*" onchange="previewVoucher(this)">
+                                        </label>
+                                        <button type="button" class="btn btn-warning btn-sm flex-fill" style="font-size:11px;" onclick="openKameraVoucher()">
+                                            <span>📷 Kamera</span>
+                                        </button>
+                                    </div>
+                                    <input type="file" name="voucher_photo_fallback" id="fallbackKameraVoucher" class="d-none" accept="image/*" capture="environment" onchange="previewVoucher(this)">
+
+                                    <div id="previewVoucherDisplay" class="mt-2 text-center" style="display:none;">
+                                        <img id="previewVoucherImg" src="" alt="Foto Voucher" style="max-width:100%; max-height:160px; border:1px solid #fd7e14; border-radius:6px; object-fit:contain;">
+                                        <div class="d-flex justify-content-center gap-2 mt-2">
+                                            <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size:11px;" onclick="hapusFotoVoucher()">Hapus / Ganti</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="mb-3">
                         <label class="form-label">Harga Penjualan (Rp)</label>
                         <input type="text" name="price" id="price" class="form-control rupiah" required placeholder="Otomatis jumlah layanan (15.000)">
@@ -318,11 +387,16 @@
                                         <span class="badge bg-success mb-1"><%= lay.trim() %></span><% if(idx < (s.service_name.split(',').length-1)) { %><br><% } %>
                                     <% }) %>
                                     <% if (s.discount && s.discount > 0) { %>
-                                        <div><span class="badge bg-success mt-1" style="font-size:10px;">🛵 <%= s.promo_name || 'Grab' %> (-Rp <%= Number(s.discount).toLocaleString('id-ID') %>)</span></div>
+                                        <% const isVoucherSale = s.promo_name && String(s.promo_name).indexOf('Voucher') === 0; %>
+                                        <div><span class="badge <%= isVoucherSale ? 'bg-warning text-dark' : 'bg-success' %> mt-1" style="font-size:10px;"><%= isVoucherSale ? '🎟️' : '🛵' %> <%= s.promo_name || 'Grab' %> (-Rp <%= Number(s.discount).toLocaleString('id-ID') %>)</span></div>
                                     <% } %>
                                 </td>
                                 <td>
-                                    <strong>Rp <%= s.price.toLocaleString('id-ID') %></strong><br>
+                                    <strong>Rp <%= Number(s.price || 0).toLocaleString('id-ID') %></strong>
+                                    <% if (s.discount && s.discount > 0) { %>
+                                        <br><small class="text-muted text-decoration-line-through">Rp <%= (Number(s.price || 0) + Number(s.discount || 0)).toLocaleString('id-ID') %></small>
+                                    <% } %>
+                                    <br>
                                     <% if (s.akun_kas && s.akun_kas.toLowerCase().includes('qris')) { %>
                                         <span class="badge bg-info text-dark">QRIS</span>
                                     <% } else { %>
@@ -339,6 +413,13 @@
                                         <div class="mt-1">
                                             <a href="<%= s.promo_photo %>" target="_blank" class="btn btn-xs btn-outline-success py-0 px-1" style="font-size:11px;" title="Lihat Foto Bukti Driver Grab">
                                                 📸 Bukti Grab
+                                            </a>
+                                        </div>
+                                    <% } %>
+                                    <% if (s.voucher_photo) { %>
+                                        <div class="mt-1">
+                                            <a href="<%= s.voucher_photo %>" target="_blank" class="btn btn-xs btn-outline-warning py-0 px-1" style="font-size:11px;" title="Lihat Foto Voucher">
+                                                🎟️ Foto Voucher
                                             </a>
                                         </div>
                                     <% } %>
@@ -402,12 +483,16 @@
                 <video id="videoKameraQris" autoplay playsinline muted style="width:100%; max-height:320px; background:#000; border-radius:8px;"></video>
                 <canvas id="canvasCaptureQris" style="display:none"></canvas>
                 <small id="kameraStatusQris" class="text-muted d-block mt-2">Izinkan kamera...</small>
+                <div id="kameraHelpQris" class="alert alert-warning text-start small mt-2 mb-0" style="display:none;"></div>
             </div>
-            <div class="modal-footer d-flex justify-content-between">
-                <button type="button" class="btn btn-outline-secondary btn-sm" onclick="switchKameraQris()">🔄 Putar Kamera</button>
+            <div class="modal-footer d-flex justify-content-between flex-wrap gap-2">
+                <div class="d-flex flex-wrap gap-2">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="switchKameraQris()">🔄 Putar Kamera</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm" id="kameraFallbackBtnQris" onclick="pakaiKameraFallback()" style="display:none;">📱 Kamera HP / Pilih Foto</button>
+                </div>
                 <div>
                     <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Batal</button>
-                    <button type="button" class="btn btn-success btn-sm" onclick="captureFotoQris()">📸 Ambil</button>
+                    <button type="button" class="btn btn-success btn-sm" id="kameraAmbilBtnQris" onclick="captureFotoQris()">📸 Ambil</button>
                 </div>
             </div>
         </div>
@@ -415,10 +500,133 @@
 </div>
 
 <script>
-let activeCameraMode = 'qris'; // 'qris' atau 'promo'
+let activeCameraMode = 'qris'; // 'qris', 'promo', atau 'voucher'
+
+function setVoucherInputsEnabled(enabled) {
+    const select = document.getElementById('voucherNumberSelect');
+    const photo = document.getElementById('voucherPhotoInput');
+    const fb = document.getElementById('fallbackKameraVoucher');
+    if (select) select.disabled = !enabled;
+    if (photo) photo.disabled = !enabled;
+    if (fb) fb.disabled = !enabled;
+}
+
+function handleVoucherChange() {
+    const toggle = document.getElementById('voucherToggle');
+    const isVoucher = !!(toggle && toggle.checked);
+    const promoToggle = document.getElementById('promoGrabToggle');
+
+    // Voucher dan Promo Driver Grab tidak boleh aktif bersamaan
+    if (isVoucher && promoToggle && promoToggle.checked) {
+        promoToggle.checked = false;
+        const promoDetails = document.getElementById('promoGrabDetails');
+        if (promoDetails) promoDetails.style.display = 'none';
+    }
+
+    const details = document.getElementById('voucherDetails');
+    if (details) details.style.display = isVoucher ? 'block' : 'none';
+
+    const select = document.getElementById('voucherNumberSelect');
+    if (select) select.required = isVoucher;
+    setVoucherInputsEnabled(isVoucher);
+
+    const priceEl = document.getElementById('price');
+    if (priceEl) {
+        if (isVoucher) {
+            priceEl.readOnly = true;
+            priceEl.setAttribute('data-allow-zero', 'true');
+            priceEl.required = false;
+        } else {
+            priceEl.readOnly = false;
+            priceEl.removeAttribute('data-allow-zero');
+            priceEl.required = true;
+        }
+    }
+
+    if (!isVoucher) {
+        hapusFotoVoucher();
+        if (select) select.value = '';
+    }
+
+    updatePriceMulti();
+}
 
 function handlePromoGrabChange() {
+    const promoToggle = document.getElementById('promoGrabToggle');
+    if (promoToggle && promoToggle.checked) {
+        const voucherToggle = document.getElementById('voucherToggle');
+        if (voucherToggle && voucherToggle.checked) {
+            voucherToggle.checked = false;
+            handleVoucherChange();
+            return;
+        }
+    }
     updatePriceMulti();
+}
+
+function previewVoucher(input){
+    const wrap = document.getElementById('previewVoucherDisplay');
+    const img = document.getElementById('previewVoucherImg');
+    const mainInput = document.getElementById('voucherPhotoInput');
+    if(input.files && input.files[0]){
+        const f = input.files[0];
+        if(f.size > 4*1024*1024){
+            alert('Ukuran foto maksimal 4MB');
+            input.value = '';
+            if (wrap) wrap.style.display = 'none';
+            return;
+        }
+        if(!f.type.startsWith('image/')){
+            alert('Hanya file gambar yang diperbolehkan');
+            input.value = '';
+            if (wrap) wrap.style.display = 'none';
+            return;
+        }
+        if (input.id === 'fallbackKameraVoucher' && mainInput && window.DataTransfer) {
+            try {
+                const dt = new DataTransfer();
+                dt.items.add(f);
+                mainInput.files = dt.files;
+            } catch(e) {}
+        }
+        const reader = new FileReader();
+        reader.onload = e => {
+            if (img) img.src = e.target.result;
+            if (wrap) wrap.style.display = 'block';
+        };
+        reader.readAsDataURL(f);
+    } else if (wrap) {
+        wrap.style.display = 'none';
+    }
+}
+
+function hapusFotoVoucher(){
+    const inp = document.getElementById('voucherPhotoInput');
+    if(inp) inp.value = '';
+    const fb = document.getElementById('fallbackKameraVoucher');
+    if(fb) fb.value = '';
+    const wrap = document.getElementById('previewVoucherDisplay');
+    if(wrap) wrap.style.display = 'none';
+    const img = document.getElementById('previewVoucherImg');
+    if(img) img.src = '';
+}
+
+function openKameraVoucher(){
+    activeCameraMode = 'voucher';
+    const title = document.getElementById('modalKameraTitle');
+    if(title) title.textContent = 'Ambil Foto Voucher';
+
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+        const fb = document.getElementById('fallbackKameraVoucher');
+        if(fb) fb.click();
+        else alert('Kamera tidak didukung pada browser ini.');
+        return;
+    }
+    const modalEl = document.getElementById('modalKameraQris');
+    const modal = new bootstrap.Modal(modalEl);
+    modal.show();
+    currentFacingModeQris = 'environment';
+    startKameraQris(currentFacingModeQris);
 }
 
 function previewPromoGrab(input){
@@ -550,6 +758,27 @@ function hapusFotoQris(){
 let streamKameraQris = null;
 let currentFacingModeQris = 'environment';
 
+function resetKameraUi() {
+    const help = document.getElementById('kameraHelpQris');
+    const fallbackBtn = document.getElementById('kameraFallbackBtnQris');
+    const ambilBtn = document.getElementById('kameraAmbilBtnQris');
+    if (help) { help.style.display = 'none'; help.innerHTML = ''; }
+    if (fallbackBtn) fallbackBtn.style.display = 'none';
+    if (ambilBtn) ambilBtn.disabled = false;
+}
+
+function tampilkanBantuanKamera(pesan, detail) {
+    const help = document.getElementById('kameraHelpQris');
+    const fallbackBtn = document.getElementById('kameraFallbackBtnQris');
+    const ambilBtn = document.getElementById('kameraAmbilBtnQris');
+    if (help) {
+        help.innerHTML = '<strong>' + pesan + '</strong><br><span class="text-muted">' + detail + '</span>';
+        help.style.display = 'block';
+    }
+    if (fallbackBtn) fallbackBtn.style.display = 'inline-block';
+    if (ambilBtn) ambilBtn.disabled = true;
+}
+
 function startKameraQris(mode){
     const video = document.getElementById('videoKameraQris');
     const status = document.getElementById('kameraStatusQris');
@@ -557,14 +786,23 @@ function startKameraQris(mode){
         streamKameraQris.getTracks().forEach(t => t.stop());
         streamKameraQris = null;
     }
+    resetKameraUi();
+    if(video) video.srcObject = null;
     status.textContent = 'Meminta kamera (' + (mode === 'user' ? 'Depan' : 'Belakang') + ')...';
-    const tryCam = (m) => navigator.mediaDevices.getUserMedia({
-        video: { facingMode: m, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false
-    });
 
-    tryCam(mode)
-        .catch(() => tryCam(mode === 'user' ? 'environment' : 'user'))
+    const tryCam = (constraints) => navigator.mediaDevices.getUserMedia(constraints);
+    const attempts = [
+        { video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { ideal: mode === 'user' ? 'environment' : 'user' } }, audio: false },
+        { video: true, audio: false }
+    ];
+    let lastErr = null;
+    const attempt = (i) => {
+        if (i >= attempts.length) return Promise.reject(lastErr);
+        return tryCam(attempts[i]).catch(err => { lastErr = err; return attempt(i + 1); });
+    };
+
+    attempt(0)
         .then(s => {
             streamKameraQris = s;
             video.srcObject = s;
@@ -580,8 +818,50 @@ function startKameraQris(mode){
             setTimeout(play, 600);
         })
         .catch(err => {
-            status.textContent = 'Gagal buka kamera: ' + err.message;
+            const name = (err && err.name) || '';
+            status.textContent = 'Kamera tidak bisa dibuka.';
+            if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+                tampilkanBantuanKamera(
+                    'Izin kamera diblokir browser.',
+                    'Klik ikon 🔒/🎥 di address bar → izinkan Kamera, lalu muat ulang halaman. ' +
+                    'Windows: Setelan → Privasi & keamanan → Kamera → izinkan browser. ' +
+                    'Atau pakai tombol "Kamera HP / Pilih Foto" di bawah.'
+                );
+            } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+                tampilkanBantuanKamera(
+                    'Kamera tidak terdeteksi di perangkat ini.',
+                    'Perangkat tidak punya kamera aktif. Gunakan tombol "Kamera HP / Pilih Foto" untuk memilih file foto voucher.'
+                );
+            } else if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') {
+                tampilkanBantuanKamera(
+                    'Kamera sedang dipakai aplikasi lain.',
+                    'Tutup aplikasi lain yang memakai kamera (Zoom, WhatsApp, dll), lalu klik "Putar Kamera" untuk mencoba lagi. ' +
+                    'Atau gunakan tombol "Kamera HP / Pilih Foto".'
+                );
+            } else {
+                tampilkanBantuanKamera(
+                    'Gagal membuka kamera.',
+                    'Pastikan browser diizinkan memakai kamera. Gunakan tombol "Kamera HP / Pilih Foto" sebagai alternatif.'
+                );
+            }
+            console.error('getUserMedia error:', name, err && err.message);
         });
+}
+
+function pakaiKameraFallback(){
+    const map = {
+        voucher: 'fallbackKameraVoucher',
+        promo: 'fallbackKameraPromo',
+        qris: 'fallbackKameraQris'
+    };
+    const id = map[activeCameraMode] || 'fallbackKameraQris';
+    const input = document.getElementById(id);
+    if (!input) return alert('Input foto tidak ditemukan.');
+    const modalEl = document.getElementById('modalKameraQris');
+    const inst = bootstrap.Modal.getInstance(modalEl);
+    if (inst) inst.hide();
+    // beri waktu modal tertutup agar dialog file tidak terblokir
+    setTimeout(() => input.click(), 250);
 }
 
 function switchKameraQris(){
@@ -618,7 +898,17 @@ function captureFotoQris(){
         if(!blob) return alert('Gagal memproses gambar');
         if(blob.size > 4*1024*1024) return alert('Foto melebihi 4MB');
 
-        if (activeCameraMode === 'promo') {
+        if (activeCameraMode === 'voucher') {
+            const voucherInput = document.getElementById('voucherPhotoInput');
+            const voucherWrap = document.getElementById('previewVoucherDisplay');
+            const voucherImg = document.getElementById('previewVoucherImg');
+            const file = new File([blob], 'voucher_kamera_' + Date.now() + '.jpg', { type: 'image/jpeg' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            if (voucherInput) voucherInput.files = dt.files;
+            if (voucherImg) voucherImg.src = URL.createObjectURL(blob);
+            if (voucherWrap) voucherWrap.style.display = 'block';
+        } else if (activeCameraMode === 'promo') {
             const promoInput = document.getElementById('promoPhotoInput');
             const promoWrap = document.getElementById('previewPromoDisplay');
             const promoImg = document.getElementById('previewPromoImg');
@@ -651,6 +941,7 @@ function captureFotoQris(){
 
 // Data Layanan Cuci Motor & Karyawan (dari backend)
 const CUCI_SERVICES = <%- JSON.stringify(_cuciSvcs || []) %>;
+const VOUCHER_DISCOUNT_JS = <%- JSON.stringify(Number(typeof voucherDiscount !== 'undefined' ? voucherDiscount : 25000)) %>;
 const ALL_WORKERS = <%- JSON.stringify(workers || []) %>;
 const DEFAULT_CUCI_SVC = (CUCI_SERVICES.find(s => !/free/i.test(s.name)) || CUCI_SERVICES[0] || {}).name || 'Cuci Motor Kecil';
 
@@ -958,29 +1249,45 @@ function updatePriceMulti(){
     const countEl = document.getElementById('layananCount');
     if (countEl) countEl.textContent = count;
 
-    // Perhitungan Promo Driver Grab (Diskon Rp 5.000 / Motor)
+    // Perhitungan Diskon: Voucher Rp25.000 ATAU Promo Driver Grab Rp5.000/motor
     const promoToggle = document.getElementById('promoGrabToggle');
     const isPromo = promoToggle && promoToggle.checked;
+    const voucherToggle = document.getElementById('voucherToggle');
+    const isVoucher = voucherToggle && voucherToggle.checked;
+    const voucherNumberSelect = document.getElementById('voucherNumberSelect');
+    const voucherNumber = voucherNumberSelect ? voucherNumberSelect.value : '';
     const motorCount = currentMotorCount > 1 ? (motorSlotsData ? motorSlotsData.length : currentMotorCount) : 1;
-    const discount = isPromo ? (5000 * motorCount) : 0;
+    let discount = 0;
+    if (isVoucher) discount = Math.min(VOUCHER_DISCOUNT_JS, sum);
+    else if (isPromo) discount = Math.min(5000 * motorCount, sum);
 
     const discountInput = document.getElementById('discountInput');
     if (discountInput) discountInput.value = discount;
     const promoNameInput = document.getElementById('promoNameInput');
-    if (promoNameInput) promoNameInput.value = isPromo ? 'Promo Driver Grab' : '';
+    if (promoNameInput) promoNameInput.value = isVoucher ? (voucherNumber ? `Voucher #${voucherNumber}` : 'Voucher') : (isPromo ? 'Promo Driver Grab' : '');
 
     const promoDetails = document.getElementById('promoGrabDetails');
     const promoText = document.getElementById('promoGrabDiscountText');
     if (promoDetails) promoDetails.style.display = isPromo ? 'block' : 'none';
     if (promoText) promoText.textContent = `-Rp ${formatRupiah(discount)} (${motorCount} Motor)`;
 
+    const voucherText = document.getElementById('voucherDiscountText');
+    if (voucherText) voucherText.textContent = `-Rp ${formatRupiah(discount)}`;
+
     const finalPrice = Math.max(0, sum - discount);
     const priceEl = document.getElementById('price');
-    if (priceEl) priceEl.value = finalPrice > 0 ? formatRupiah(finalPrice) : '';
+    if (priceEl) {
+        if (isVoucher) priceEl.value = formatRupiah(finalPrice);
+        else priceEl.value = finalPrice > 0 ? formatRupiah(finalPrice) : '';
+    }
 
     const priceNote = document.getElementById('priceNote');
     if (priceNote) {
-        if (isPromo && sum > 0) {
+        if (isVoucher && sum > 0) {
+            const label = voucherNumber ? `Voucher #${voucherNumber}` : 'Voucher';
+            const totalText = finalPrice === 0 ? '<strong class="text-success">GRATIS (Rp 0)</strong>' : `<strong>Rp ${formatRupiah(finalPrice)}</strong>`;
+            priceNote.innerHTML = `<span class="text-warning fw-bold">🎟️ ${label} Aktif:</span> Rp ${formatRupiah(sum)} - Rp ${formatRupiah(discount)} = ${totalText}`;
+        } else if (isPromo && sum > 0) {
             priceNote.innerHTML = `<span class="text-success fw-bold">🛵 Diskon Grab Aktif:</span> Rp ${formatRupiah(sum)} - Rp ${formatRupiah(discount)} = <strong>Rp ${formatRupiah(finalPrice)}</strong>`;
         } else {
             priceNote.innerHTML = 'Otomatis sum layanan, bisa edit manual (≥1.000).';
@@ -1064,12 +1371,35 @@ function validatePenjualan(form){
         }
     }
 
-    // Validasi Wajib Foto Bukti untuk QRIS
+    // Validasi Wajib Foto Bukti & Nomor untuk Voucher Diskon
+    const voucherToggle = document.getElementById('voucherToggle');
+    const isVoucher = voucherToggle && voucherToggle.checked;
+    if (isVoucher) {
+        const voucherSelect = document.getElementById('voucherNumberSelect');
+        if (!voucherSelect || !voucherSelect.value) {
+            alert('Validasi gagal: Pilih nomor voucher (1-100) yang diserahkan pelanggan!');
+            if (voucherSelect) voucherSelect.focus();
+            return false;
+        }
+        const voucherInput = document.getElementById('voucherPhotoInput');
+        const voucherFb = document.getElementById('fallbackKameraVoucher');
+        const hasVoucherFile = (voucherInput && voucherInput.files && voucherInput.files.length > 0)
+            || (voucherFb && voucherFb.files && voucherFb.files.length > 0);
+        if (!hasVoucherFile) {
+            alert('Validasi gagal: Transaksi Voucher WAJIB melampirkan foto voucher yang diserahkan pelanggan!');
+            return false;
+        }
+    }
+
+    // Validasi Wajib Foto Bukti untuk QRIS (transaksi GRATIS via voucher tidak perlu bukti)
     const sel = form.akun_kas;
     if (sel) {
         const opt = sel.options[sel.selectedIndex];
         const isQris = (opt && opt.getAttribute('data-type') === 'QRIS') || (sel.value && sel.value.toLowerCase().includes('qris'));
-        if (isQris) {
+        const priceEl = document.getElementById('price');
+        const finalPrice = priceEl ? parseRupiah(priceEl.value) : NaN;
+        const isFreeVoucher = isVoucher && !isNaN(finalPrice) && finalPrice === 0;
+        if (isQris && !isFreeVoucher) {
             const photoInput = document.getElementById('photoQris');
             const photoFb = document.getElementById('fallbackKameraQris');
             const hasQrisFile = (photoInput && photoInput.files && photoInput.files.length > 0)
@@ -1192,6 +1522,7 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshClientTxId();
     setMotorCount(1);
     toggleQrisProof();
+    handleVoucherChange();
     const modalEl = document.getElementById('modalKameraQris');
     if (modalEl) {
         modalEl.addEventListener('hidden.bs.modal', function () {
@@ -1217,8 +1548,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const optAcc = selAcc && selAcc.options ? selAcc.options[selAcc.selectedIndex] : null;
                 const isQrisOff = (optAcc && optAcc.getAttribute('data-type') === 'QRIS') || (selAcc && selAcc.value && selAcc.value.toLowerCase().includes('qris'));
                 const promoChk = document.getElementById('promoGrabToggle');
-                if (isQrisOff || (promoChk && promoChk.checked)) {
-                    alert('Transaksi dengan lampiran foto (QRIS / Promo Grab) memerlukan koneksi internet karena foto tidak dapat diantrekan offline.');
+                const voucherChk = document.getElementById('voucherToggle');
+                if (isQrisOff || (promoChk && promoChk.checked) || (voucherChk && voucherChk.checked)) {
+                    alert('Transaksi dengan lampiran foto (QRIS / Promo Grab / Voucher) memerlukan koneksi internet karena foto tidak dapat diantrekan offline.');
                     return;
                 }
                 let formData = new FormData(salesForm);
@@ -1239,6 +1571,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 refreshClientTxId();
                 setMotorCount(1);
                 toggleQrisProof();
+                const voucherToggleReset = document.getElementById('voucherToggle');
+                if (voucherToggleReset) {
+                    voucherToggleReset.checked = false;
+                    handleVoucherChange();
+                }
                 const priceEl = document.getElementById('price');
                 if (priceEl) priceEl.value = '';
                 const lc = document.getElementById('layananCount');

@@ -14,6 +14,12 @@ const telegram = require('./telegram');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Voucher Diskon Rp25.000 (nomor 1-100, sekali pakai)
+const VOUCHER_DISCOUNT = 25000;
+const VOUCHER_MAX_NUMBER = 100;
+const VOUCHER_COMMISSION = 4000; // Komisi flat per layanan untuk transaksi voucher
+const DISCOUNT_ACCOUNT = 'Diskon Penjualan';
+
 const expressLayouts = require('express-ejs-layouts');
 
 // Setup Middleware
@@ -136,8 +142,10 @@ const storage = multer.diskStorage({
     filename: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
         let prefix = 'nota_';
-        if (file.fieldname === 'promo_photo') {
+        if (file.fieldname === 'promo_photo' || file.fieldname === 'promo_photo_fallback') {
             prefix = 'grab_';
+        } else if (file.fieldname === 'voucher_photo' || file.fieldname === 'voucher_photo_fallback') {
+            prefix = 'voucher_';
         } else if (file.fieldname === 'photo' || file.fieldname === 'payment_proof' || (req.originalUrl && req.originalUrl.includes('/sales'))) {
             prefix = 'qris_';
         }
@@ -194,6 +202,33 @@ async function uploadToSupabase(filePath, remoteFileName, mimeType) {
     }
 }
 
+// Hapus file foto di Supabase Storage berdasarkan URL publiknya (dipakai saat transaksi dihapus)
+async function deleteFromSupabaseByUrl(publicUrl) {
+    try {
+        if (!publicUrl || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) return;
+        const marker = `/storage/v1/object/public/${SUPABASE_BUCKET}/`;
+        const idx = String(publicUrl).indexOf(marker);
+        if (idx < 0) return;
+        const remotePath = String(publicUrl).slice(idx + marker.length);
+        if (!remotePath) return;
+        const endpoint = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${remotePath}`;
+        const res = await fetch(endpoint, {
+            method: 'DELETE',
+            headers: {
+                'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+                'apikey': SUPABASE_SERVICE_KEY
+            }
+        });
+        if (!res.ok) {
+            console.warn('[Supabase delete] gagal hapus', remotePath, res.status, await res.text());
+        } else {
+            console.log('[Supabase delete] foto dihapus:', remotePath);
+        }
+    } catch (err) {
+        console.warn('[Supabase delete] error:', err.message);
+    }
+}
+
 // Healthcheck untuk Railway
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
@@ -212,7 +247,8 @@ const cachedShopSettings = {
     outlet_latitude: '-5.149285',
     outlet_longitude: '119.429529',
     outlet_radius_meters: '100',
-    outlet_address: 'Jalan Monginsidi Baru, Green City, Rappocini, Makassar'
+    outlet_address: 'Jalan Monginsidi Baru, Green City, Rappocini, Makassar',
+    voucher_commission: String(VOUCHER_COMMISSION)
 };
 
 // Helper: Hitung Jarak GPS Akurat Menggunakan Formula Haversine (dalam satuan Meter)
@@ -285,18 +321,36 @@ function isMainWashService(name, svcObj = null) {
 }
 
 /**
+ * Catat jurnal multi-baris (mis. Penjualan bruto: Kas + Diskon vs Pendapatan) dalam satu transaksi atomik.
+ * Validasi debit = kredit agar buku besar selalu balance.
+ */
+async function recordJournalLines(tx, { date = null, description, lines }) {
+    const ts = date || getCurrentUtcSqlTimestamp();
+    const totalDebit = lines.reduce((s, l) => s + Number(l.debit || 0), 0);
+    const totalCredit = lines.reduce((s, l) => s + Number(l.credit || 0), 0);
+    if (Math.abs(totalDebit - totalCredit) > 0.005) {
+        throw new Error(`Jurnal tidak balance (debit ${totalDebit} vs kredit ${totalCredit})`);
+    }
+    for (const line of lines) {
+        await tx.run(
+            "INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?, ?, ?, ?, ?)",
+            [ts, description, Number(line.debit || 0), Number(line.credit || 0), line.account]
+        );
+    }
+}
+
+/**
  * Catat pasangan jurnal double-entry (Debit lalu Kredit) secara berurutan di dalam transaksi.
  */
 async function recordDoubleEntryJournal(tx, { date = null, description, debitAccount, creditAccount, amount }) {
-    const ts = date || getCurrentUtcSqlTimestamp();
-    await tx.run(
-        "INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?, ?, ?, 0, ?)",
-        [ts, description, amount, debitAccount]
-    );
-    await tx.run(
-        "INSERT INTO journals (date, description, debit, credit, account_type) VALUES (?, ?, 0, ?, ?)",
-        [ts, description, amount, creditAccount]
-    );
+    return recordJournalLines(tx, {
+        date,
+        description,
+        lines: [
+            { account: debitAccount, debit: amount, credit: 0 },
+            { account: creditAccount, debit: 0, credit: amount }
+        ]
+    });
 }
 
 // Helper: Format Nomor Nota Kasir (Daily Reset, Date+Seq, or Global ID)
@@ -318,7 +372,7 @@ function formatReceiptNumber(sale, dailySeq, format = 'daily') {
 }
 
 function refreshShopSettings() {
-    db.all("SELECT key, value FROM settings WHERE key LIKE 'shop_%' OR key LIKE 'receipt_%' OR key LIKE 'outlet_%'", (err, rows) => {
+    db.all("SELECT key, value FROM settings WHERE key LIKE 'shop_%' OR key LIKE 'receipt_%' OR key LIKE 'outlet_%' OR key = 'voucher_commission'", (err, rows) => {
         if (!err && rows) {
             rows.forEach(r => {
                 let val = r.value;
@@ -334,6 +388,26 @@ function refreshShopSettings() {
     });
 }
 refreshShopSettings();
+
+// Baca nilai setting angka (Rupiah) langsung dari DB dengan fallback default
+function getSettingRupiah(key, fallback) {
+    return new Promise(resolve => {
+        db.get("SELECT value FROM settings WHERE key = ?", [key], (err, row) => {
+            if (err || !row || row.value === null || row.value === undefined || String(row.value).trim() === '') {
+                return resolve(fallback);
+            }
+            const parsed = parseRupiah(row.value);
+            resolve((parsed === null || isNaN(parsed)) ? fallback : parsed);
+        });
+    });
+}
+
+// Nilai komisi voucher saat ini (dari setting Master, default Rp4.000)
+function getVoucherCommissionCached() {
+    const raw = cachedShopSettings.voucher_commission;
+    const parsed = parseRupiah(raw);
+    return (parsed === null || isNaN(parsed)) ? VOUCHER_COMMISSION : parsed;
+}
 
 // Helper parsing tanggal SQLite (UTC) ke Waktu Indonesia Tengah (WITA - Asia/Makassar)
 const WITA_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
@@ -786,13 +860,13 @@ app.get('/', requireLogin, async (req, res) => {
             ] = await Promise.all([
                 new Promise(r => db.all("SELECT * FROM inventory WHERE COALESCE(min_stock,5) > 0 AND stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT * FROM journals", (e, rows) => r(rows || []))),
-                new Promise(r => db.get(`SELECT ${UNIT_COUNT_SQL} as c, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)`, [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
-                new Promise(r => db.get("SELECT COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
+                new Promise(r => db.get(`SELECT ${UNIT_COUNT_SQL} as c, COALESCE(SUM(price + COALESCE(discount,0)),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)`, [today], (e, row) => r(row || { c: 0, omzet: 0 }))),
+                new Promise(r => db.get("SELECT COALESCE(SUM(price + COALESCE(discount,0)),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.omzet : 0))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, row) => r(row ? row.total : 0))),
                 new Promise(r => db.get(`SELECT ${UNIT_COUNT_SQL} as c FROM sales`, (e, row) => r(row ? row.c : 0))),
                 new Promise(r => db.get("SELECT COUNT(*) as c FROM expenses", (e, row) => r(row ? row.c : 0))),
                 new Promise(r => db.get("SELECT COALESCE(SUM(amount),0) as total FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?)", [firstDay], (e, row) => r(row ? row.total : 0))),
-                new Promise(r => db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, COALESCE(SUM(price),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [dateFilter], (e, rows) => r(rows || []))),
+                new Promise(r => db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, COALESCE(SUM(price + COALESCE(discount,0)),0) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT date(datetime(date, '+8 hours')) as tgl, COALESCE(SUM(amount),0) as exp FROM expenses WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC", [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all(`SELECT strftime('%H', datetime(date, '+8 hours')) as jam, ${UNIT_COUNT_SQL} as count FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY jam ORDER BY jam ASC`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all(`SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, ${UNIT_COUNT_SQL} as units, COALESCE(SUM(price), 0) as total FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY akun`, [dateFilter], (e, rows) => r(rows || []))),
@@ -806,7 +880,7 @@ app.get('/', requireLogin, async (req, res) => {
                 if (j.account_type === 'Kas Besar') kasBesar += j.debit - j.credit;
                 else if (j.account_type === 'Kas Kecil' || j.account_type === 'Kas') kasKecil += j.debit - j.credit;
                 else if (j.account_type === 'QRIS') qrisSaldo += j.debit - j.credit;
-                else if (j.account_type !== 'Pendapatan' && j.account_type !== 'Biaya' && j.account_type !== 'Modal') bankSaldo += j.debit - j.credit;
+                else if (j.account_type !== 'Pendapatan' && j.account_type !== 'Biaya' && j.account_type !== 'Modal' && j.account_type !== DISCOUNT_ACCOUNT) bankSaldo += j.debit - j.credit;
             });
             const totalDana = kasBesar + kasKecil + qrisSaldo + bankSaldo;
 
@@ -936,7 +1010,10 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
                                 const addonServices = (services || [])
                                     .filter(s => !isMainWashService(s.name, s))
                                     .sort((a, b) => (a.price || 0) - (b.price || 0));
-                                res.render('sales', { services, cuciServices, addonServices, workers, accounts: akunBayar, recentSales, total, totalPages, currentPage: safePage, limit: limitNum, query: { from: from||'', to: to||'', search: search||'' }, kasKecil, qrisSaldo });
+                                db.all("SELECT number FROM vouchers WHERE COALESCE(is_used, 0) = 0 ORDER BY number ASC", (eV, voucherRows) => {
+                                    const vouchersAvailable = (voucherRows || []).map(r => r.number);
+                                    res.render('sales', { services, cuciServices, addonServices, workers, accounts: akunBayar, recentSales, total, totalPages, currentPage: safePage, limit: limitNum, query: { from: from||'', to: to||'', search: search||'' }, kasKecil, qrisSaldo, vouchersAvailable, voucherDiscount: VOUCHER_DISCOUNT, voucherMaxNumber: VOUCHER_MAX_NUMBER, voucherCommission: getVoucherCommissionCached() });
+                                });
                             });
                         });
                     });
@@ -946,8 +1023,15 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
     });
 });
 
-app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount: 1 }, { name: 'photo_fallback', maxCount: 1 }, { name: 'promo_photo', maxCount: 1 }, { name: 'promo_photo_fallback', maxCount: 1 }]), (req, res) => {
-    const { customer_name, license_plate, price, worker_name, akun_kas } = req.body;
+app.post('/sales', requireAdminOrOwner, upload.fields([
+    { name: 'photo', maxCount: 1 },
+    { name: 'photo_fallback', maxCount: 1 },
+    { name: 'promo_photo', maxCount: 1 },
+    { name: 'promo_photo_fallback', maxCount: 1 },
+    { name: 'voucher_photo', maxCount: 1 },
+    { name: 'voucher_photo_fallback', maxCount: 1 }
+]), (req, res) => {
+    const { customer_name, license_plate, worker_name, akun_kas } = req.body;
     // dukung multi layanan: service_names bisa array, atau service_name single (backward compat)
     let serviceNames = req.body.service_names || req.body.service_name;
     if (!serviceNames) serviceNames = [];
@@ -955,28 +1039,48 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
     serviceNames = serviceNames.filter(s=>s && String(s).trim()).map(s=>String(s).trim());
     const service_name = serviceNames.join(', ');
     const admin_name = req.session.user.username;
-    const salePrice = parseRupiah(price);
+    const formPrice = parseRupiah(req.body.price);
     let kasAkun = akun_kas && String(akun_kas).trim() ? String(akun_kas).trim() : 'Kas Kecil';
+
+    const isPromoGrab = req.body.is_promo_grab === '1' || req.body.is_promo_grab === 'true' || req.body.promo_name === 'Promo Driver Grab';
+    const isVoucher = req.body.is_voucher === '1' || req.body.is_voucher === 'true';
+    const voucherNumberRaw = String(req.body.voucher_number || '').trim();
+    const voucherNumber = isVoucher ? parseInt(voucherNumberRaw, 10) : null;
 
     const qrisFile = (req.files && ((req.files['photo'] && req.files['photo'][0]) || (req.files['photo_fallback'] && req.files['photo_fallback'][0]))) || req.file || null;
     const promoFile = (req.files && ((req.files['promo_photo'] && req.files['promo_photo'][0]) || (req.files['promo_photo_fallback'] && req.files['promo_photo_fallback'][0]))) || null;
+    const voucherFile = (req.files && ((req.files['voucher_photo'] && req.files['voucher_photo'][0]) || (req.files['voucher_photo_fallback'] && req.files['voucher_photo_fallback'][0]))) || null;
 
     function cleanupFiles() {
         if (qrisFile && qrisFile.path) { try { fs.unlinkSync(qrisFile.path); } catch(e){} }
         if (promoFile && promoFile.path) { try { fs.unlinkSync(promoFile.path); } catch(e){} }
+        if (voucherFile && voucherFile.path) { try { fs.unlinkSync(voucherFile.path); } catch(e){} }
     }
 
     if (!isValidName(customer_name,2) || !isValidPlat(license_plate) || serviceNames.length===0 || !worker_name) {
         cleanupFiles();
         return res.status(400).send('Validasi gagal: Nama (≥2) / Plat alfanumerik 2-150 (contoh: DD 1234 ABC atau DD 1234 AB / DD 5678 CD) / Pekerja wajib & pilih minimal 1 layanan. <a href="/sales">Kembali</a>');
     }
-    if (isNaN(salePrice) || salePrice < 1000) {
+
+    // Satu transaksi hanya boleh memakai SATU jenis promo: Voucher ATAU Driver Grab
+    if (isVoucher && isPromoGrab) {
         cleanupFiles();
-        return res.status(400).send('Validasi gagal: Harga harus angka ≥ 1000 (boleh format 15.000). <a href="/sales">Kembali</a>');
+        return res.status(400).send('Validasi gagal: Voucher Diskon dan Promo Driver Grab tidak boleh digabung dalam satu transaksi. Pilih salah satu. <a href="/sales">Kembali</a>');
+    }
+
+    // Validasi dasar voucher (nomor 1-100 & foto wajib)
+    if (isVoucher) {
+        if (!Number.isInteger(voucherNumber) || voucherNumber < 1 || voucherNumber > VOUCHER_MAX_NUMBER) {
+            cleanupFiles();
+            return res.status(400).send(`Validasi gagal: Nomor voucher wajib diisi dan harus antara 1 s/d ${VOUCHER_MAX_NUMBER}. <a href="/sales">Kembali</a>`);
+        }
+        if (!voucherFile) {
+            cleanupFiles();
+            return res.status(400).send('Validasi gagal: Transaksi Voucher WAJIB melampirkan foto voucher yang diserahkan pelanggan. <a href="/sales">Kembali</a>');
+        }
     }
 
     // Validasi Promo Driver Grab
-    const isPromoGrab = req.body.is_promo_grab === '1' || req.body.is_promo_grab === 'true' || req.body.promo_name === 'Promo Driver Grab';
     if (isPromoGrab && !promoFile) {
         cleanupFiles();
         return res.status(400).send('Validasi gagal: Transaksi Promo Driver Grab WAJIB melampirkan foto bukti (layar aplikasi Grab Driver aktif / helm/jaket atribut Grab)! <a href="/sales">Kembali</a>');
@@ -987,12 +1091,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
         const accMap = new Map((accRows||[]).map(r=>[r.name, r.type]));
         if (!accMap.has(kasAkun)) kasAkun='Kas Kecil';
 
-        // Validasi wajib foto bukti jika QRIS
         const isQris = accMap.get(kasAkun) === 'QRIS' || kasAkun.toLowerCase().includes('qris');
-        if (isQris && !qrisFile) {
-            cleanupFiles();
-            return res.status(400).send('Validasi gagal: Transaksi QRIS WAJIB melampirkan foto bukti pembayaran! <a href="/sales">Kembali</a>');
-        }
 
         db.all('SELECT name, price, commission, is_addon FROM services WHERE isActive=1', async (e, rows)=>{
             const serviceMap = new Map((rows||[]).map(r=>[r.name, r]));
@@ -1035,18 +1134,57 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                 return res.status(400).send(`Validasi gagal: Jumlah paket cuci (${cuciMotorServices.length}) harus sesuai dengan jumlah motor (${motorWorkers.length}). <a href="/sales">Kembali</a>`);
             }
 
-            // Hitung total komisi pencuci (utuh, tidak terpotong promo)
+            // Hitung total komisi pencuci.
+            // Khusus transaksi voucher: komisi dibuat flat sesuai pengaturan Master (default Rp4.000 per layanan).
+            const voucherCommissionValue = isVoucher
+                ? await getSettingRupiah('voucher_commission', VOUCHER_COMMISSION)
+                : VOUCHER_COMMISSION;
+            const commissionForService = (svc) => isVoucher
+                ? voucherCommissionValue
+                : (svc && typeof svc.commission === 'number' ? svc.commission : 0);
+
             let totalKomisi = 0;
             serviceNames.forEach(name => {
-                const svc = serviceMap.get(name);
-                if (svc && typeof svc.commission === 'number') {
-                    totalKomisi += svc.commission;
-                }
+                totalKomisi += commissionForService(serviceMap.get(name));
             });
 
-            // Hitung diskon promo jika ada
-            const discount = isPromoGrab ? (5000 * effectiveMotorCount) : 0;
-            const promoName = isPromoGrab ? 'Promo Driver Grab' : null;
+            // Subtotal dihitung dari harga layanan di database (bukan dari input kasir)
+            let serviceSubtotal = 0;
+            serviceNames.forEach(name => {
+                const svc = serviceMap.get(name);
+                if (svc) serviceSubtotal += Number(svc.price || 0);
+            });
+
+            // Diskon: Voucher Rp25.000 (cap subtotal) ATAU Grab Rp5.000/motor (cap subtotal)
+            let discount = 0;
+            if (isVoucher) discount = Math.min(VOUCHER_DISCOUNT, serviceSubtotal);
+            else if (isPromoGrab) discount = Math.min(5000 * effectiveMotorCount, serviceSubtotal);
+
+            const promoName = isVoucher ? `Voucher #${voucherNumber}` : (isPromoGrab ? 'Promo Driver Grab' : null);
+
+            // Harga final: voucher dipaksa server (subtotal - diskon); Grab mengikuti input form (net)
+            const salePrice = isVoucher ? Math.max(0, serviceSubtotal - discount) : formPrice;
+
+            if (isVoucher) {
+                if (!(serviceSubtotal > 0)) {
+                    cleanupFiles();
+                    return res.status(400).send('Validasi gagal: Subtotal layanan tidak valid untuk voucher. <a href="/sales">Kembali</a>');
+                }
+            } else if (isNaN(salePrice) || salePrice < 1000) {
+                cleanupFiles();
+                return res.status(400).send('Validasi gagal: Harga harus angka ≥ 1000 (boleh format 15.000). <a href="/sales">Kembali</a>');
+            }
+
+            if (salePrice < 0) {
+                cleanupFiles();
+                return res.status(400).send('Validasi gagal: Harga tidak boleh negatif. <a href="/sales">Kembali</a>');
+            }
+
+            // QRIS wajib bukti hanya jika ada uang yang dibayar (transaksi gratis voucher tidak perlu bukti)
+            if (isQris && salePrice > 0 && !qrisFile) {
+                cleanupFiles();
+                return res.status(400).send('Validasi gagal: Transaksi QRIS WAJIB melampirkan foto bukti pembayaran! <a href="/sales">Kembali</a>');
+            }
 
             let photoUrl = null;
             if (qrisFile) {
@@ -1057,11 +1195,23 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             }
 
             let promoPhotoUrl = null;
-            if (promoFile) {
+            if (isPromoGrab && promoFile) {
                 promoPhotoUrl = '/uploads/' + promoFile.filename;
                 const remoteName = 'promo/' + promoFile.filename;
                 const cloudUrl = await uploadToSupabase(promoFile.path, remoteName, promoFile.mimetype);
                 if (cloudUrl) promoPhotoUrl = cloudUrl;
+            } else if (promoFile && promoFile.path) {
+                try { fs.unlinkSync(promoFile.path); } catch (e) {}
+            }
+
+            let voucherPhotoUrl = null;
+            if (isVoucher && voucherFile) {
+                voucherPhotoUrl = '/uploads/' + voucherFile.filename;
+                const remoteName = 'voucher/' + voucherFile.filename;
+                const cloudUrl = await uploadToSupabase(voucherFile.path, remoteName, voucherFile.mimetype);
+                if (cloudUrl) voucherPhotoUrl = cloudUrl;
+            } else if (voucherFile && voucherFile.path) {
+                try { fs.unlinkSync(voucherFile.path); } catch (e) {}
             }
 
             let finalMotorName = String(req.body.motor_name || '').trim().slice(0, 150);
@@ -1113,12 +1263,39 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                         return { id: recentDup.id, deduplicated: true };
                     }
 
+                    // Validasi & kunci voucher di dalam transaksi agar nomor tidak bisa dipakai dua kali
+                    if (isVoucher) {
+                        const voucherRow = await tx.get("SELECT number, is_used FROM vouchers WHERE number = ?", [voucherNumber]);
+                        if (!voucherRow) {
+                            const errVoucher = new Error(`Voucher #${voucherNumber} tidak ditemukan.`);
+                            errVoucher.statusCode = 400;
+                            throw errVoucher;
+                        }
+                        if (Number(voucherRow.is_used) === 1) {
+                            const errVoucher = new Error(`Voucher #${voucherNumber} sudah pernah digunakan dan tidak bisa dipakai lagi.`);
+                            errVoucher.statusCode = 400;
+                            throw errVoucher;
+                        }
+                    }
+
                     const saleRes = await tx.run(
-                        `INSERT INTO sales (customer_name, license_plate, motor_name, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, client_tx_id, date) 
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                        [customer_name, license_plate, finalMotorName, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, clientTxId, txDate]
+                        `INSERT INTO sales (customer_name, license_plate, motor_name, service_name, price, worker_name, admin_name, phone, akun_kas, photo, commission, discount, promo_name, promo_photo, voucher_number, voucher_photo, client_tx_id, date) 
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [customer_name, license_plate, finalMotorName, service_name, salePrice, finalWorkerName, admin_name, phoneNum, kasAkun, photoUrl, totalKomisi, discount, promoName, promoPhotoUrl, isVoucher ? voucherNumber : null, voucherPhotoUrl, clientTxId, txDate]
                     );
                     const newSaleId = saleRes.lastID;
+
+                    if (isVoucher) {
+                        const voucherUpdate = await tx.run(
+                            "UPDATE vouchers SET is_used = 1, sale_id = ?, used_at = ?, photo = ? WHERE number = ? AND COALESCE(is_used, 0) = 0",
+                            [newSaleId, txDate, voucherPhotoUrl, voucherNumber]
+                        );
+                        if (!voucherUpdate.changes) {
+                            const errVoucher = new Error(`Voucher #${voucherNumber} baru saja digunakan transaksi lain. Silakan pilih nomor voucher lain.`);
+                            errVoucher.statusCode = 400;
+                            throw errVoucher;
+                        }
+                    }
 
                     // Rekam komisi per motor ke sale_commissions
                     if (motorWorkers.length > 0) {
@@ -1130,7 +1307,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                             const platForSlot = (motorPlats[idx] || platTokens[idx] || license_plate).trim();
                             const motorNameForSlot = String(motorNames[idx] || motorNameTokens[idx] || '').trim().slice(0, 60);
                             const svcObj = serviceMap.get(svcNameForSlot);
-                            const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
+                            const commVal = commissionForService(svcObj);
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
 
                             await tx.run(
@@ -1145,7 +1322,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                         const fallbackAddonWorker = (req.body.addon_worker || motorWorkers[0] || worker_name).trim();
                         for (const addonName of addonServices) {
                             const svcObj = serviceMap.get(addonName);
-                            const commVal = svcObj && typeof svcObj.commission === 'number' ? svcObj.commission : 0;
+                            const commVal = commissionForService(svcObj);
                             const priceVal = svcObj && typeof svcObj.price === 'number' ? svcObj.price : 0;
                             await tx.run(
                                 `INSERT INTO sale_commissions (sale_id, motor_index, license_plate, motor_name, service_name, worker_name, commission, price, date)
@@ -1162,14 +1339,20 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
                         );
                     }
 
-                    // Catat pasangan jurnal Kas/QRIS (Debit) dan Pendapatan (Kredit) dalam satu transaksi atomik
-                    await recordDoubleEntryJournal(tx, {
-                        date: txDate,
-                        description: journalDesc,
-                        debitAccount: kasAkun,
-                        creditAccount: 'Pendapatan',
-                        amount: salePrice
-                    });
+                    // Jurnal formal (Opsi 2):
+                    // Debit Kas/QRIS (net) + Debit Diskon Penjualan (diskon) ; Kredit Pendapatan (bruto)
+                    const grossAmount = salePrice + discount;
+                    if (grossAmount > 0) {
+                        const journalLines = [];
+                        if (salePrice > 0) journalLines.push({ account: kasAkun, debit: salePrice, credit: 0 });
+                        if (discount > 0) journalLines.push({ account: DISCOUNT_ACCOUNT, debit: discount, credit: 0 });
+                        journalLines.push({ account: 'Pendapatan', debit: 0, credit: grossAmount });
+                        await recordJournalLines(tx, {
+                            date: txDate,
+                            description: journalDesc,
+                            lines: journalLines
+                        });
+                    }
 
                     return { id: newSaleId, deduplicated: false };
                 });
@@ -1185,7 +1368,8 @@ app.post('/sales', requireAdminOrOwner, upload.fields([{ name: 'photo', maxCount
             } catch (err) {
                 console.error('[POST /sales transaction error]', err);
                 cleanupFiles();
-                return res.status(500).send('Gagal menyimpan transaksi penjualan: ' + err.message + ' <a href="/sales">Kembali</a>');
+                const statusCode = err && err.statusCode ? err.statusCode : 500;
+                return res.status(statusCode).send(`Gagal menyimpan transaksi penjualan: ${err.message} <a href="/sales">Kembali</a>`);
             }
         });
     });
@@ -1206,30 +1390,53 @@ app.post('/sales/delete', requireOwner, async (req, res) => {
                 throw errNotFound;
             }
             const amount = Number(sale.price || 0);
+            const discountAmount = Number(sale.discount || 0);
             const revAkun = (sale.akun_kas && String(sale.akun_kas).trim()) ? String(sale.akun_kas).trim() : 'Kas Kecil';
-            if (amount > 0) {
-                await recordDoubleEntryJournal(tx, {
+            // Transaksi lama (Grab sebelum fitur voucher) hanya punya jurnal neto tanpa baris Diskon Penjualan.
+            // Deteksi agar reversal tetap balance dan tidak memunculkan saldo diskon palsu.
+            let hasDiscountJournal = false;
+            if (discountAmount > 0) {
+                const discountLine = await tx.get(
+                    "SELECT id FROM journals WHERE date = ? AND account_type = ? AND description LIKE ? LIMIT 1",
+                    [sale.date, DISCOUNT_ACCOUNT, `%${sale.license_plate || ''}%`]
+                );
+                hasDiscountJournal = Boolean(discountLine);
+            }
+            const reversalGross = hasDiscountJournal ? (amount + discountAmount) : amount;
+            if (reversalGross > 0) {
+                const reversalLines = [{ account: 'Pendapatan', debit: reversalGross, credit: 0 }];
+                if (amount > 0) reversalLines.push({ account: revAkun, debit: 0, credit: amount });
+                if (hasDiscountJournal && discountAmount > 0) reversalLines.push({ account: DISCOUNT_ACCOUNT, debit: 0, credit: discountAmount });
+                await recordJournalLines(tx, {
                     date: getCurrentUtcSqlTimestamp(),
                     description: `Pembatalan/Hapus Duplikat Penjualan #${sale.id} - Plat: ${sale.license_plate || '-'} (${sale.service_name || '-'}) → ${revAkun}`,
-                    debitAccount: 'Pendapatan',
-                    creditAccount: revAkun,
-                    amount
+                    lines: reversalLines
                 });
+            }
+            // Bebaskan kembali nomor voucher agar bisa dipakai ulang
+            if (sale.voucher_number) {
+                await tx.run(
+                    "UPDATE vouchers SET is_used = 0, sale_id = NULL, used_at = NULL, photo = NULL WHERE sale_id = ? OR number = ?",
+                    [sale.id, sale.voucher_number]
+                );
             }
             await tx.run("DELETE FROM sale_commissions WHERE sale_id = ?", [sale.id]);
             await tx.run("DELETE FROM sales WHERE id = ?", [sale.id]);
             return sale;
         });
 
-        for (const photoPath of [deletedSale.photo, deletedSale.promo_photo]) {
-            if (photoPath && String(photoPath).startsWith('/uploads/')) {
+        for (const photoPath of [deletedSale.photo, deletedSale.promo_photo, deletedSale.voucher_photo]) {
+            if (!photoPath) continue;
+            if (String(photoPath).startsWith('/uploads/')) {
                 const stillUsed = await new Promise(resolve => {
-                    db.get("SELECT id FROM sales WHERE photo = ? OR promo_photo = ? LIMIT 1", [photoPath, photoPath], (e, row) => resolve(Boolean(row)));
+                    db.get("SELECT id FROM sales WHERE photo = ? OR promo_photo = ? OR voucher_photo = ? LIMIT 1", [photoPath, photoPath, photoPath], (e, row) => resolve(Boolean(row)));
                 });
                 if (!stillUsed) {
                     const localPath = path.join(__dirname, 'data', 'uploads', path.basename(photoPath));
                     try { if (fs.existsSync(localPath)) fs.unlinkSync(localPath); } catch (_) {}
                 }
+            } else if (String(photoPath).startsWith('http')) {
+                await deleteFromSupabaseByUrl(photoPath);
             }
         }
 
@@ -1333,6 +1540,46 @@ app.get('/receipt-preview', requireOwner, (req, res) => {
         });
     });
 });
+
+// Halaman Owner: Monitoring Voucher Diskon Rp25.000 (nomor 1-100)
+app.get('/voucher', requireOwner, (req, res) => {
+    const status = String(req.query.status || '').trim();
+    const search = String(req.query.search || '').trim();
+    const where = [];
+    const params = [];
+    if (status === 'used') where.push("COALESCE(v.is_used, 0) = 1");
+    else if (status === 'available') where.push("COALESCE(v.is_used, 0) = 0");
+    if (search) {
+        where.push("CAST(v.number AS TEXT) LIKE ?");
+        params.push(`%${search}%`);
+    }
+    const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    db.get(`SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN COALESCE(is_used, 0) = 1 THEN 1 ELSE 0 END) AS used,
+        SUM(CASE WHEN COALESCE(is_used, 0) = 0 THEN 1 ELSE 0 END) AS available
+        FROM vouchers`, (eStats, statsRow) => {
+        const stats = statsRow || { total: 0, used: 0, available: 0 };
+        db.all(`SELECT v.*, s.customer_name, s.license_plate, s.service_name AS sale_service, s.price AS sale_price, s.discount AS sale_discount, s.date AS sale_date
+                FROM vouchers v
+                LEFT JOIN sales s ON s.id = v.sale_id
+                ${whereClause}
+                ORDER BY v.number ASC`, params, (err, vouchers) => {
+            if (err) {
+                console.error('[GET /voucher]', err);
+                return res.status(500).send('Gagal memuat data voucher.');
+            }
+            res.render('voucher', {
+                vouchers: vouchers || [],
+                stats,
+                voucherDiscount: VOUCHER_DISCOUNT,
+                voucherCommission: getVoucherCommissionCached(),
+                query: { status, search }
+            });
+        });
+    });
+});
+
 
 // Routes - Expenses (Phase 4 formal: filter tanggal, search, pagination + foto + stok integrasi 5.4)
 app.get('/expenses', requireAdminOrOwner, (req, res) => {
@@ -2277,6 +2524,8 @@ function renderMaster(res, error = null, success = null) {
                         const fullAttendanceBonus = parseInt(settingsMap.full_attendance_bonus || '150000', 10);
                         const fullAttendanceBonusEnabled = settingsMap.full_attendance_bonus_enabled === '1';
                         const adminContentCommission = parseInt(settingsMap.admin_content_commission || '10000', 10);
+                        const parsedVoucherCommission = parseRupiah(settingsMap.voucher_commission);
+                        const voucherCommission = (parsedVoucherCommission === null || isNaN(parsedVoucherCommission)) ? VOUCHER_COMMISSION : parsedVoucherCommission;
                         const lateFineEnabled = settingsMap.late_fine_enabled !== '0';
                         const lateFineStartDate = settingsMap.late_fine_start_date || '2026-12-01';
                         const workStartTime = settingsMap.work_start_time || '07:30';
@@ -2294,6 +2543,10 @@ function renderMaster(res, error = null, success = null) {
                             const stat = fs.statSync(dbPath);
                             dbSizeStr = (stat.size / 1024).toFixed(1) + ' KB';
                         }
+
+                        db.get("SELECT COUNT(*) AS total, SUM(CASE WHEN is_used=1 THEN 1 ELSE 0 END) AS used FROM vouchers", (errV, vRow) => {
+                        const voucherTotal = Number((vRow && vRow.total) || VOUCHER_MAX_NUMBER);
+                        const voucherUsed = Number((vRow && vRow.used) || 0);
 
                         res.render('master', {
                             services: services || [],
@@ -2330,8 +2583,16 @@ function renderMaster(res, error = null, success = null) {
                             outletRadiusMeters,
                             outletAddress,
                             dbSizeStr,
+                            voucherStats: {
+                                total: voucherTotal,
+                                used: voucherUsed,
+                                available: Math.max(0, voucherTotal - voucherUsed)
+                            },
+                            voucherDiscount: VOUCHER_DISCOUNT,
+                            voucherCommission,
                             error,
                             success
+                        });
                         });
                     });
                 });
@@ -2743,6 +3004,25 @@ app.post('/master/settings/payroll', requireOwner, (req, res) => {
             renderMaster(res, null, 'Pengaturan Gaji, Bonus Masuk Full, Komisi Konten & Denda Keterlambatan berhasil disimpan!');
         });
     });
+});
+
+// --- Pengaturan Nominal Komisi Flat Transaksi Voucher ---
+app.post('/master/settings/voucher', requireOwner, (req, res) => {
+    const parsed = parseRupiah(req.body.voucher_commission);
+    if (parsed === null || isNaN(parsed) || parsed < 0 || parsed > 1000000) {
+        return renderMaster(res, 'Komisi voucher tidak valid. Masukkan angka 0 – 1.000.000 (boleh format 4.000).');
+    }
+    const commissionVal = Math.round(parsed);
+    db.run(
+        "INSERT INTO settings (key, value) VALUES ('voucher_commission', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [String(commissionVal)],
+        async (err) => {
+            if (err) return renderMaster(res, 'Gagal menyimpan komisi voucher: ' + err.message);
+            refreshShopSettings();
+            try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Master] uploadDbNow error:', e.message); }
+            renderMaster(res, null, `Komisi flat transaksi voucher berhasil disimpan: Rp ${commissionVal.toLocaleString('id-ID')} per layanan.`);
+        }
+    );
 });
 
 // --- Pengaturan & Notifikasi Telegram Bot ---
@@ -3731,11 +4011,12 @@ app.get('/reports', requireOwner, (req, res) => {
             const offset = (safePage - 1) * limitNum;
             db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) DESC, id DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals) => {
                 // Aggregate filtered (kas besar + kecil + QRIS + bank)
-                let fKas=0, fKasBesar=0, fKasKecil=0, fPendapatan=0, fBiaya=0;
+                let fKas=0, fKasBesar=0, fKasKecil=0, fPendapatan=0, fDiskon=0, fBiaya=0;
                 const fAkunSaldo = {};
-                const isKas = (t)=> t!=='Pendapatan' && t!=='Biaya' && t!=='Modal';
+                const isKas = (t)=> t!=='Pendapatan' && t!=='Biaya' && t!=='Modal' && t!==DISCOUNT_ACCOUNT;
                 (allJournals||[]).forEach(j=>{
                     if(j.account_type==='Pendapatan') fPendapatan+= j.credit - j.debit;
+                    if(j.account_type===DISCOUNT_ACCOUNT) fDiskon+= j.debit - j.credit;
                     if(j.account_type==='Biaya') fBiaya+= j.debit - j.credit;
                     if(isKas(j.account_type)){
                         const v=j.debit - j.credit;
@@ -3746,7 +4027,8 @@ app.get('/reports', requireOwner, (req, res) => {
                         else if(normAkun==='Kas Kecil') fKasKecil+=v;
                     }
                 });
-                const fLaba=fPendapatan - fBiaya;
+                const fPendapatanNeto = fPendapatan - fDiskon;
+                const fLaba=fPendapatanNeto - fBiaya;
                 // Ledger: hitung saldo berjalan dari awal (terlama->terbaru), lalu balik ke terbaru->terlama untuk tampilan
                 const ledger={};
                 const sorted=[...(allJournals || [])].sort((a,b)=> (parseUtcTimestampMs(a.date) - parseUtcTimestampMs(b.date)) || (a.id - b.id));
@@ -3775,9 +4057,9 @@ app.get('/reports', requireOwner, (req, res) => {
                         // KPI for dashboard-like
                         const today=getWitaTime().toISOString().slice(0,10);
                         const firstDay=getWitaTime().toISOString().slice(0,8) + '01';
-                        db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, todayRow)=>{
-                            db.get(`SELECT SUM(price) as omzetBulan FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)`, [firstDay], (e, bulanRow)=>{
-                                db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, SUM(price) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?, '-6 days') GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [today], (e, tren)=>{
+                        db.get("SELECT COALESCE(SUM((LENGTH(license_plate) - LENGTH(REPLACE(license_plate, '/', ''))) + 1), 0) as c, SUM(price + COALESCE(discount,0)) as omzet FROM sales WHERE date(datetime(date, '+8 hours'))=date(?)", [today], (e, todayRow)=>{
+                            db.get(`SELECT SUM(price + COALESCE(discount,0)) as omzetBulan FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)`, [firstDay], (e, bulanRow)=>{
+                                db.all(`SELECT date(datetime(date, '+8 hours')) as tgl, ${UNIT_COUNT_SQL} as trx, SUM(price + COALESCE(discount,0)) as omzet FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?, '-6 days') GROUP BY date(datetime(date, '+8 hours')) ORDER BY tgl ASC`, [today], (e, tren)=>{
                                     db.all("SELECT * FROM accounts ORDER BY type, name ASC", (e, accounts)=>{
                         db.all("SELECT account_type, SUM(debit - credit) as saldo FROM journals GROUP BY account_type", (e, saldoRows)=>{
                             const saldoMap={};
@@ -3787,7 +4069,7 @@ app.get('/reports', requireOwner, (req, res) => {
                             const isFiltered = Boolean(from || to);
                             res.render('reports', { 
                                 journals, allJournals, total, totalPages, currentPage: safePage, limit: limitNum, query:{from: from||'', to: to||''}, isFiltered,
-                                totalPendapatan: fPendapatan, totalBiaya: fBiaya, totalKas: fKas, totalKasBesar: fKasBesar, totalKasKecil: fKasKecil, labaBersih: fLaba,
+                                totalPendapatan: fPendapatan, totalDiskon: fDiskon, totalPendapatanNeto: fPendapatanNeto, totalBiaya: fBiaya, totalKas: fKas, totalKasBesar: fKasBesar, totalKasKecil: fKasKecil, labaBersih: fLaba,
                                 ledger, biayaPerKategori: biayaPerKategori||[], totalStock, accounts: accounts||[], saldoMap, fAkunSaldo,
                                 kpiToday: todayRow||{c:0, omzet:0}, kpiBulan: bulanRow||{omzetBulan:0}, tren: tren||[]
                             });

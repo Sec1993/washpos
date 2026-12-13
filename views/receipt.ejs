@@ -120,13 +120,17 @@
             <% } %>
         </div>
         <% if (sale.discount && sale.discount > 0) { %>
+            <div class="receipt-row">
+                <span>Subtotal:</span>
+                <span>Rp <%= (Number(sale.price || 0) + Number(sale.discount || 0)).toLocaleString('id-ID') %></span>
+            </div>
             <div class="receipt-row" style="color: #198754; font-weight: bold;">
-                <span>Diskon (<%= sale.promo_name || 'Promo Grab' %>):</span>
+                <span><%= sale.promo_name && String(sale.promo_name).indexOf('Voucher') === 0 ? ('Voucher' + (sale.voucher_number ? ' #' + sale.voucher_number : '')) : ('Diskon (' + (sale.promo_name || 'Promo Grab') + ')') %>:</span>
                 <span>-Rp <%= Number(sale.discount).toLocaleString('id-ID') %></span>
             </div>
         <% } %>
         <hr>
-        <div class="receipt-row bold" style="font-size: 14px;"><span>Total Tagihan:</span> <span>Rp <%= sale.price.toLocaleString('id-ID') %></span></div>
+        <div class="receipt-row bold" style="font-size: 14px;"><span>Total Tagihan:</span> <span>Rp <%= Number(sale.price || 0).toLocaleString('id-ID') %><%= Number(sale.price || 0) === 0 ? ' (GRATIS)' : '' %></span></div>
         <div class="receipt-row"><span>Metode Bayar:</span> <span><%= sale.akun_kas || 'Kas Kecil (Tunai)' %></span></div>
         <hr>
         <div class="receipt-row"><span>Kasir:</span> <span><%= sale.admin_name %></span></div>
@@ -184,9 +188,11 @@
         <% if (sale.phone && sale.phone.length > 5) { 
             let waNum = sale.phone.replace(/^0/, '62').replace(/[^0-9]/g, '');
             let brand = (typeof shopSettings !== 'undefined' && shopSettings.shop_name) ? shopSettings.shop_name : 'Prime Motowash';
+            let subtotalWa = (sale.discount && sale.discount > 0) ? `\nSubtotal: Rp ${(Number(sale.price || 0) + Number(sale.discount || 0)).toLocaleString('id-ID')}` : '';
             let promoWaStr = (sale.discount && sale.discount > 0) ? `\nDiskon (${sale.promo_name || 'Promo Grab'}): -Rp ${Number(sale.discount).toLocaleString('id-ID')}` : '';
             let motorInfoWa = (sale.motor_name && String(sale.motor_name).trim()) ? ` (${String(sale.motor_name).trim()})` : '';
-            let waText = encodeURIComponent(`Halo ${sale.customer_name},\n\nKendaraan *${sale.license_plate}*${motorInfoWa} Anda sudah selesai dicuci di *${brand}*.${promoWaStr}\nTotal tagihan: Rp ${sale.price.toLocaleString('id-ID')}.\n\nTerima kasih atas kunjungan Anda!`);
+            let totalWa = Number(sale.price || 0) === 0 ? 'Rp 0 (GRATIS)' : `Rp ${Number(sale.price || 0).toLocaleString('id-ID')}`;
+            let waText = encodeURIComponent(`Halo ${sale.customer_name},\n\nKendaraan *${sale.license_plate}*${motorInfoWa} Anda sudah selesai dicuci di *${brand}*.${subtotalWa}${promoWaStr}\nTotal tagihan: ${totalWa}.\n\nTerima kasih atas kunjungan Anda!`);
         %>
             <a href="https://wa.me/<%= waNum %>?text=<%= waText %>" target="_blank" class="btn-action btn-wa">
                 💬 Kirim Notif WhatsApp
@@ -376,10 +382,11 @@
                 <% }) %>
             <% } %>
             <% if (sale.discount && sale.discount > 0) { %>
+                headerTxt += "Subtotal : Rp <%= (Number(sale.price || 0) + Number(sale.discount || 0)).toLocaleString('id-ID') %>\n";
                 headerTxt += "Diskon (" + <%- escJs(sale.promo_name || 'Grab') %> + ") : -Rp <%= Number(sale.discount).toLocaleString('id-ID') %>\n";
             <% } %>
             headerTxt += "--------------------------------\n";
-            headerTxt += "\x1B\x21\x08Total   : Rp <%= sale.price.toLocaleString('id-ID') %>\x1B\x21\x00\n"; // Bold
+            headerTxt += "\x1B\x21\x08Total   : Rp <%= Number(sale.price || 0).toLocaleString('id-ID') %><%= Number(sale.price || 0) === 0 ? ' (GRATIS)' : '' %>\x1B\x21\x00\n"; // Bold
             headerTxt += "Bayar   : " + <%- escJs(sale.akun_kas || 'Kas Kecil (Tunai)') %> + "\n";
             headerTxt += "Kasir   : " + <%- escJs(sale.admin_name || '') %> + "\n";
             headerTxt += "--------------------------------\n";
