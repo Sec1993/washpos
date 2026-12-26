@@ -1,6 +1,6 @@
-<div class="d-flex justify-content-between align-items-center mb-3">
-    <h2 class="mb-0">Modul Penjualan</h2>
-    <div class="d-flex gap-2 align-items-center flex-wrap">
+<div class="d-flex flex-wrap gap-2 justify-content-between align-items-center mb-3">
+    <h2 class="mb-0">Penjualan</h2>
+    <div class="d-flex gap-2 align-items-center flex-wrap" id="cashSummary">
         <button type="button" class="btn btn-sm btn-outline-info text-dark fw-bold" data-bs-toggle="modal" data-bs-target="#modalTelegramReport">
             ✈️ Tutup Kasir / Telegram
         </button>
@@ -8,15 +8,49 @@
         <a href="/kas/qris" class="badge bg-warning text-dark fs-6 text-decoration-none" title="Klik lihat history QRIS untuk closing">📱 QRIS: Rp <%= (typeof qrisSaldo !== 'undefined' ? qrisSaldo : 0).toLocaleString('id-ID') %> • History Closing</a>
     </div>
 </div>
-<small class="text-muted d-block mb-3">Kas outlet real-time — setiap penjualan/pengeluaran mengubah Kas/QRIS terpilih. Karyawan: Kas Kecil & QRIS.</small>
+<style>
+    .wash-panel{border:1px solid #c9dedb;border-radius:14px;background:#f5fbfa;padding:16px}
+    .wash-panel h5{font-weight:700;font-size:1.09rem;color:#164b43}
+    .wash-panel .counter{font-variant-numeric:tabular-nums;border-radius:20px;background:#d6eee8;color:#155847;padding:3px 10px;font-size:.84rem}
+    #openOrders{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,295px),1fr));gap:10px;max-height:365px;overflow:auto}
+    .wash-ticket{padding:14px 15px;background:#fff;border:1px solid #dae6e4;box-shadow:0 2px 4px #23444008;border-radius:11px;overflow-wrap:anywhere}
+    .wash-ticket .plate{font-weight:750;letter-spacing:.035em;color:#123530}
+    .wash-ticket .stamp{font-size:.78rem;font-weight:600;color:#775114;background:#fff2ce;border-radius:6px;padding:4px 7px}
+    .wash-pay{background:#087667;color:white;border-color:#087667;font-weight:600}
+    .wash-pay:hover,.wash-pay:focus{background:#04594c;color:white}
+    .wash-tabs{display:flex;gap:4px;border-radius:10px;background:#eef2f6;padding:4px}
+    .wash-tabs button{flex:1;background:none;border:1px solid transparent;border-radius:7px;font-weight:600;font-size:.92rem;color:#556270;padding:8px 3px}
+    .wash-tabs button[aria-pressed=true]{background:white;color:#12604e;box-shadow:0 1px 4px #001d321a;border-color:#d9e5e2}
+    #salesFormCard {scroll-margin-top:10px}
+    #salesFormCard fieldset{min-width:0}
+    #salesFormCard .form-label{font-weight:600;font-size:.91rem}
+    #pendingSales .queue-line{overflow-wrap:anywhere}
+    #salesMessage:empty,#pendingSales:empty{display:none}
+    @media(max-width:575px){.wash-panel{padding:12px}.wash-ticket{padding:12px}#openOrders{max-height:315px}}
+</style>
+<div id="salesMessage" role="status" aria-live="polite"></div>
+<div id="pendingSales" role="alert"></div>
+<section class="wash-panel mb-3" aria-labelledby="orderBoardTitle">
+    <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+        <h5 class="m-0 d-flex align-items-center gap-2" id="orderBoardTitle">Sedang dicuci <span class="counter" id="orderCount"><%= openOrders.length %></span></h5>
+        <button class="btn btn-sm btn-outline-secondary" type="button" id="refreshOrders">Perbarui antrean</button>
+    </div>
+    <p id="boardStatus" class="text-muted small mt-1 mb-0">Pilih Bayar saat pelanggan siap membayar.</p>
+    <div id="openOrders"></div>
+</section>
 
 <div class="row">
     <div class="col-md-5">
         <div class="card shadow-sm mb-4" id="salesFormCard">
-            <div class="card-header bg-success text-white">Input Transaksi Baru</div>
             <div class="card-body">
-                <form action="/sales" method="POST" enctype="multipart/form-data" onsubmit="return validatePenjualan(this)">
+                <div class="wash-tabs mb-3" id="saleModes" role="group" aria-label="Cara mencatat penjualan">
+                    <button type="button" id="modeStart" aria-pressed="true">Mulai cuci</button>
+                    <button type="button" id="modePay" aria-pressed="false">Langsung bayar</button>
+                </div>
+                <div id="orderSummary" class="mb-3" hidden></div>
+                <form id="saleForm" action="/sales" method="POST" enctype="multipart/form-data" onsubmit="return false" autocomplete="off">
                     <input type="hidden" name="client_tx_id" id="clientTxId" value="">
+                    <fieldset id="workDetails">
                     <!-- Mode Transaksi Jumlah Motor -->
                     <div class="mb-3">
                         <div class="d-flex justify-content-between align-items-center mb-1">
@@ -108,8 +142,8 @@
                             <div id="cuci1MotorWrap">
                                 <% if (_cuciSvcs.length > 0) { %>
                                     <div class="d-flex justify-content-between align-items-center mb-1 pb-1 border-bottom">
-                                        <span class="badge bg-primary" style="font-size: 11px;">🏍️ Paket Cuci / Promo (Pilih Maks 1)</span>
-                                        <small class="text-muted" style="font-size: 10px;">Otomatis ganti jika klik yang lain</small>
+                                        <span class="small fw-semibold text-primary">Paket cuci atau promo</span>
+                                        <small class="text-muted">Pilih satu</small>
                                     </div>
                                     <% _cuciSvcs.forEach(s => { %>
                                         <div class="form-check py-1">
@@ -146,8 +180,23 @@
                             <% } %>
                         </div>
                         <small class="text-muted" id="layananHelpNote">Maksimal 1 paket cuci motor. Layanan tambahan (seperti Poles Helm) bisa dipilih bersamaan. Dipilih <span id="layananCount">0</span> layanan.</small>
-                        <div class="invalid-feedback d-block" id="layananError" style="display:none !important;">Pilih minimal 1 layanan.</div>
+                        <div class="invalid-feedback" id="layananError">Pilih minimal 1 layanan.</div>
                     </div>
+                    <div class="mb-3" id="singleWorkerWrap">
+                        <label class="form-label" for="singleWorkerSelect">Pencuci <span class="text-danger">*</span></label>
+                        <select name="worker_name" id="singleWorkerSelect" class="form-select" required>
+                            <option value="">Pilih pencuci</option>
+                            <% workers.forEach(w => { %>
+                                <option value="<%= w.name %>"><%= w.name %></option>
+                            <% }) %>
+                        </select>
+                    </div>
+                    </fieldset>
+                    <div id="startInfo" class="mb-3">
+                        <div class="d-flex justify-content-between mb-1"><span>Estimasi</span><strong id="startAmount">Rp 0</strong></div>
+                        <small class="text-muted">Pilih promo dan cara bayar nanti. Saldo dan komisi akan tercatat setelah pembayaran.</small>
+                    </div>
+                    <fieldset id="paymentDetails" disabled hidden>
                     <!-- PROMO DRIVER GRAB (Diskon Rp 5.000 / Motor) -->
                     <div class="card border-success mb-3 shadow-sm" style="background: #f0fff4; border-left: 4px solid #198754 !important;">
                         <div class="card-body py-2 px-3">
@@ -270,21 +319,12 @@
                         <input type="text" name="price" id="price" class="form-control rupiah" required placeholder="Otomatis jumlah layanan (15.000)">
                         <small class="text-muted" id="priceNote">Otomatis sum layanan, bisa edit manual (≥1.000).</small>
                     </div>
-                    <div class="mb-3" id="singleWorkerWrap">
-                        <label class="form-label">Pekerja (Pencuci) <span class="text-danger">*</span></label>
-                        <select name="worker_name" id="singleWorkerSelect" class="form-select" required>
-                            <option value="">-- Pilih Pekerja --</option>
-                            <% workers.forEach(w => { %>
-                                <option value="<%= w.name %>"><%= w.name %></option>
-                            <% }) %>
-                        </select>
-                        <small class="text-muted">Kelola karyawan di <a href="/master">Master</a>.</small>
-                    </div>
                     <div class="mb-3">
                         <label class="form-label">Bayar Ke <small class="text-muted">(Kas Kecil / QRIS)</small></label>
                         <select name="akun_kas" id="akunKasSelect" class="form-select" required onchange="toggleQrisProof()">
+                            <option value="" selected disabled>Pilih tunai atau QRIS</option>
                             <% accounts.forEach(a=>{ %>
-                                <option value="<%= a.name %>" data-type="<%= a.type %>" <%= a.name==='Kas Kecil'?'selected':'' %>><%= a.name %> — <%= a.type %></option>
+                                <option value="<%= a.name %>" data-type="<%= a.type %>"><%= a.name === 'Kas Kecil' ? 'Tunai · Kas Kecil' : a.name %></option>
                             <% }) %>
                         </select>
                         <small class="text-muted">Karyawan & Owner pilih <strong>Kas Kecil</strong> (tunai) atau <strong>QRIS</strong>. Transaksi QRIS wajib foto bukti.</small>
@@ -316,7 +356,10 @@
                             </div>
                         </div>
                     </div>
-                    <button type="submit" class="btn btn-success w-100">Simpan & Cetak Struk</button>
+                    </fieldset>
+                    <div id="submitProblem" class="alert alert-danger small" role="alert" hidden></div>
+                    <button type="button" class="btn btn-outline-secondary mb-2 w-100" id="cancelEdit" hidden>Batal memperbaiki</button>
+                    <button type="submit" disabled id="sendSale" class="btn wash-pay w-100 py-2">Masukkan ke antrean</button>
                 </form>
             </div>
         </div>
@@ -347,7 +390,7 @@
             </div>
         </div>
 
-        <div class="card shadow-sm">
+        <div class="card shadow-sm" id="salesHistory">
             <div class="card-header bg-secondary text-white d-flex justify-content-between align-items-center">
                 <span>Riwayat Transaksi</span>
                 <small><%= total %> transaksi • Hal <%= currentPage %>/<%= totalPages %></small>
@@ -937,9 +980,12 @@ function captureFotoQris(){
 }
 
 // Data Layanan Cuci Motor & Karyawan (dari backend)
-const CUCI_SERVICES = <%- JSON.stringify(_cuciSvcs || []) %>;
+const CUCI_SERVICES = <%- JSON.stringify(_cuciSvcs.map(s => ({name:s.name, price:s.price}))).replace(/</g, '\\u003c') %>;
 const VOUCHER_DISCOUNT_JS = <%- JSON.stringify(Number(typeof voucherDiscount !== 'undefined' ? voucherDiscount : 25000)) %>;
-const ALL_WORKERS = <%- JSON.stringify(workers || []) %>;
+const ALL_WORKERS = <%- JSON.stringify(workers.map(w => ({name:w.name}))).replace(/</g, '\\u003c') %>;
+const INITIAL_ORDERS = <%- JSON.stringify(openOrders).replace(/</g, '\\u003c') %>;
+const CASHIER = <%- JSON.stringify({ id:user.id, name:user.username, role:user.role }).replace(/</g, '\\u003c') %>;
+let checkoutOrder = null;
 const DEFAULT_CUCI_SVC = (CUCI_SERVICES.find(s => !/free/i.test(s.name)) || CUCI_SERVICES[0] || {}).name || 'Cuci Motor Kecil';
 
 let currentMotorCount = 1;
@@ -1089,13 +1135,13 @@ function renderMotorSlots() {
         let optionsHtml = '';
         CUCI_SERVICES.forEach(s => {
             const isSel = s.name === slot.service ? 'selected' : '';
-            optionsHtml += `<option value="${escAttr(s.name)}" data-price="${s.price}" data-commission="${s.commission || 0}" ${isSel}>${s.name} — Rp ${Number(s.price).toLocaleString('id-ID')}</option>`;
+            optionsHtml += `<option value="${escAttr(s.name)}" data-price="${s.price}" ${isSel}>${escAttr(s.name)} — Rp ${Number(s.price).toLocaleString('id-ID')}</option>`;
         });
 
         let optionsWorkerHtml = '<option value="">-- Pilih Pencuci --</option>';
         ALL_WORKERS.forEach(w => {
             const isSel = w.name === slot.worker ? 'selected' : '';
-            optionsWorkerHtml += `<option value="${escAttr(w.name)}" ${isSel}>${w.name}</option>`;
+            optionsWorkerHtml += `<option value="${escAttr(w.name)}" ${isSel}>${escAttr(w.name)}</option>`;
         });
 
         html += `
@@ -1243,6 +1289,8 @@ function updatePriceMulti(){
         count++;
     });
 
+    if (checkoutOrder) sum = checkoutOrder.subtotal;
+    document.getElementById('startAmount').textContent = 'Rp ' + formatRupiah(sum);
     const countEl = document.getElementById('layananCount');
     if (countEl) countEl.textContent = count;
 
@@ -1253,7 +1301,7 @@ function updatePriceMulti(){
     const isVoucher = voucherToggle && voucherToggle.checked;
     const voucherNumberSelect = document.getElementById('voucherNumberSelect');
     const voucherNumber = voucherNumberSelect ? voucherNumberSelect.value : '';
-    const motorCount = currentMotorCount > 1 ? (motorSlotsData ? motorSlotsData.length : currentMotorCount) : 1;
+    const motorCount = checkoutOrder ? checkoutOrder.motor_count : currentMotorCount;
     let discount = 0;
     if (isVoucher) discount = Math.min(VOUCHER_DISCOUNT_JS, sum);
     else if (isPromo) discount = Math.min(5000 * motorCount, sum);
@@ -1293,6 +1341,7 @@ function updatePriceMulti(){
 }
 
 function validatePenjualan(form){
+    if (checkoutOrder) return validatePayment(form);
     syncPlats();
 
     const hiddenPlat = document.getElementById('licensePlateHidden');
@@ -1323,7 +1372,7 @@ function validatePenjualan(form){
         const sw = document.getElementById('singleWorkerSelect');
         if (sw) {
             const combinedVal = uniqueWorkers.join(', ');
-            let opt = sw.querySelector(`option[value="${combinedVal}"]`);
+            let opt = Array.from(sw.options).find(o => o.value === combinedVal);
             if (!opt) {
                 opt = document.createElement('option');
                 opt.value = combinedVal;
@@ -1355,6 +1404,11 @@ function validatePenjualan(form){
         }
     }
 
+    if (document.getElementById('paymentDetails').disabled) return true;
+    return validatePayment(form);
+}
+
+function validatePayment(form) {
     // Validasi Wajib Foto Bukti untuk Promo Driver Grab
     const promoToggle = document.getElementById('promoGrabToggle');
     if (promoToggle && promoToggle.checked) {
@@ -1411,115 +1465,7 @@ function validatePenjualan(form){
     return validateRupiahForm(form);
 }
 
-// PWA Offline & Anti-Duplikat Logic
-const OFFLINE_KEY = 'washpos_offline_sales';
-let isSyncingOffline = false;
-
-function generateClientTxId() {
-    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
-        return window.crypto.randomUUID();
-    }
-    return 'tx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
-}
-
-function refreshClientTxId() {
-    const el = document.getElementById('clientTxId');
-    if (el) el.value = generateClientTxId();
-}
-
-function renderOfflineBanner() {
-    let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
-    let banner = document.getElementById('offlineBanner');
-    if (pending.length > 0) {
-        if (!banner) {
-            banner = document.createElement('div');
-            banner.id = 'offlineBanner';
-            banner.className = 'alert alert-warning py-2 mt-3 mb-0';
-            banner.innerHTML = `<strong>Mode Offline:</strong> Ada <span id="offlineCount"></span> transaksi belum tersinkronisasi. Akan dikirim otomatis saat online. <button class="btn btn-sm btn-outline-dark ms-2" type="button" onclick="syncOfflineSales(true)">Sync Manual</button>`;
-            const formCard = document.getElementById('salesFormCard');
-            if(formCard) formCard.parentNode.insertBefore(banner, formCard.nextSibling);
-        }
-        document.getElementById('offlineCount').textContent = pending.length;
-    } else if (banner) {
-        banner.remove();
-    }
-}
-
-async function syncOfflineSales(manual = false) {
-    if (isSyncingOffline) return;
-    if (!navigator.onLine) {
-        if (manual) alert("Masih tidak ada koneksi internet.");
-        return;
-    }
-    let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
-    if (pending.length === 0) return;
-
-    isSyncingOffline = true;
-    let successCount = 0;
-    try {
-        for (let i = 0; i < pending.length; i++) {
-            let p = pending[i];
-            if (!p.client_tx_id) {
-                p.client_tx_id = generateClientTxId();
-                localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
-            }
-            let fd = new URLSearchParams();
-            for (let k in p) {
-                if (Array.isArray(p[k])) p[k].forEach(v => fd.append(k, v));
-                else fd.append(k, p[k]);
-            }
-            try {
-                let res = await fetch('/sales', {
-                    method: 'POST',
-                    body: fd,
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-                });
-                const finalUrl = res.url || '';
-                if (finalUrl.includes('/login')) {
-                    if (manual) alert('Sesi login kasir telah berakhir. Silakan login ulang agar transaksi offline dapat disinkronkan (data offline tetap aman).');
-                    break;
-                }
-                if (res.ok && finalUrl.includes('/receipt/')) {
-                    pending.splice(i, 1);
-                    i--;
-                    successCount++;
-                    localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
-                    renderOfflineBanner();
-                } else if (res.status >= 400 && res.status < 500) {
-                    const errText = await res.text().catch(() => '');
-                    if (manual) alert('Transaksi offline tidak dapat dikirim otomatis (' + res.status + '): ' + errText.replace(/<[^>]*>/g, '').slice(0, 140));
-                }
-            } catch (e) {
-                break; 
-            }
-        }
-    } finally {
-        isSyncingOffline = false;
-    }
-    if (successCount > 0) {
-        showToast(`${successCount} transaksi offline berhasil disinkronkan!`);
-        setTimeout(() => window.location.reload(), 2000);
-    }
-}
-
-window.addEventListener('online', () => syncOfflineSales(false));
-window.addEventListener('pageshow', () => {
-    const sf = document.querySelector('form[action="/sales"][method="POST"]');
-    if (sf) {
-        sf.dataset.submitting = '0';
-        const btn = sf.querySelector('button[type=submit]');
-        if (btn && btn.dataset.orig) {
-            btn.disabled = false;
-            btn.innerHTML = btn.dataset.orig;
-        }
-    }
-    refreshClientTxId();
-});
 document.addEventListener('DOMContentLoaded', () => {
-    refreshClientTxId();
-    setMotorCount(1);
-    toggleQrisProof();
-    handleVoucherChange();
     const modalEl = document.getElementById('modalKameraQris');
     if (modalEl) {
         modalEl.addEventListener('hidden.bs.modal', function () {
@@ -1531,74 +1477,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (video) video.srcObject = null;
         });
     }
-
-    renderOfflineBanner();
-    if (navigator.onLine) syncOfflineSales(false);
-    
-    const salesForm = document.querySelector('form[action="/sales"][method="POST"]');
-    if (salesForm) {
-        salesForm.addEventListener('submit', function(e) {
-            if (e.defaultPrevented) return;
-            if (!navigator.onLine) {
-                e.preventDefault();
-                const selAcc = salesForm.akun_kas;
-                const optAcc = selAcc && selAcc.options ? selAcc.options[selAcc.selectedIndex] : null;
-                const isQrisOff = (optAcc && optAcc.getAttribute('data-type') === 'QRIS') || (selAcc && selAcc.value && selAcc.value.toLowerCase().includes('qris'));
-                const promoChk = document.getElementById('promoGrabToggle');
-                const voucherChk = document.getElementById('voucherToggle');
-                if (isQrisOff || (promoChk && promoChk.checked) || (voucherChk && voucherChk.checked)) {
-                    alert('Transaksi dengan lampiran foto (QRIS / Promo Grab / Voucher) memerlukan koneksi internet karena foto tidak dapat diantrekan offline.');
-                    return;
-                }
-                let formData = new FormData(salesForm);
-                let data = {};
-                for (let key of formData.keys()) {
-                    const vals = formData.getAll(key).filter(v => !(v instanceof File));
-                    if (vals.length > 0) {
-                        data[key] = vals.length > 1 ? vals : vals[0];
-                    }
-                }
-                if (!data.client_tx_id) data.client_tx_id = generateClientTxId();
-                
-                let pending = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '[]');
-                pending.push(data);
-                localStorage.setItem(OFFLINE_KEY, JSON.stringify(pending));
-                
-                salesForm.reset();
-                refreshClientTxId();
-                setMotorCount(1);
-                toggleQrisProof();
-                const voucherToggleReset = document.getElementById('voucherToggle');
-                if (voucherToggleReset) {
-                    voucherToggleReset.checked = false;
-                    handleVoucherChange();
-                }
-                const priceEl = document.getElementById('price');
-                if (priceEl) priceEl.value = '';
-                const lc = document.getElementById('layananCount');
-                if (lc) lc.textContent = '0';
-                
-                showToast("Tersimpan Offline! Akan dikirim saat online.", 'warning');
-                renderOfflineBanner();
-                
-                setTimeout(() => {
-                    salesForm.dataset.submitting = '0';
-                    const btn = salesForm.querySelector('button[type=submit]');
-                    if(btn && btn.dataset.orig){
-                        btn.disabled = false;
-                        btn.innerHTML = btn.dataset.orig;
-                    }
-                }, 100);
-            } else {
-                if (salesForm.dataset.submitting === '1') {
-                    e.preventDefault();
-                    return;
-                }
-                const txEl = document.getElementById('clientTxId');
-                if (txEl && !txEl.value) txEl.value = generateClientTxId();
-                salesForm.dataset.submitting = '1';
-            }
-        });
-    }
 });
 </script>
+<script src="/sales-queue.js?v=1" defer onerror="document.getElementById('salesMessage').textContent='Form belum siap. Periksa koneksi lalu muat ulang halaman.'"></script>

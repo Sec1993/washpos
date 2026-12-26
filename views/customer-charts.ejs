@@ -1,0 +1,139 @@
+<%
+const inlineChart = typeof standalone !== 'undefined' && standalone;
+const { top, daily } = customers;
+const fmtDay = (day,year=false) => new Date(day + 'T00:00:00Z').toLocaleDateString('id-ID',{
+    day:'numeric', month:'short', year:year?'numeric':undefined, timeZone:'UTC'
+});
+const peak = daily.reduce((max,d) => Math.max(max,d.count),1);
+const latest = daily[daily.length - 1];
+const toSales = plate => '/sales?search=' + encodeURIComponent(plate);
+%>
+<style>
+  .clients{--ink:var(--foreground,#172e45);--note:var(--muted-foreground,#536678);--line:var(--border,#dde6ec);--track:var(--secondary,#eef3f7);--sea:var(--chart-2,#0b8073);--blue:var(--chart-1,#2968c5);color:var(--ink);font-size:14px;font-variant-numeric:tabular-nums;display:grid;gap:18px;min-width:0}
+  .clients *{box-sizing:border-box}
+  .clients .client-panel{min-width:0}
+  .clients.in-app .client-panel{border:1px solid var(--line);border-radius:13px;padding:18px}
+  .clients header{display:flex;align-items:baseline;flex-wrap:wrap;column-gap:12px;row-gap:4px;justify-content:space-between}
+  .clients h3{font-size:17px;line-height:1.4;margin:0;font-weight:700;letter-spacing:-.02em}
+  .clients p{margin:5px 0 0;color:var(--note);font-size:12.5px;line-height:1.5}
+  .clients header strong{font-weight:650}
+  .clients .client-x{overflow-x:auto;padding:6px 1px 3px;scrollbar-width:thin}
+  .clients .client-bars{display:flex;align-items:stretch;gap:3px;height:192px;background:linear-gradient(to bottom,var(--line) 1px,transparent 1px) 0 16px / 100% 50px;min-width:100%}
+  .clients button.client-day{border:0;appearance:none;padding:0;margin:0;background:transparent;display:flex;align-items:center;flex-direction:column;justify-content:end;font:inherit;color:var(--note);flex:1 0 0;min-width:0;cursor:pointer;border-radius:5px}
+  .clients .client-day b{line-height:16px;font-size:11.5px;font-weight:600}
+  .clients .client-day i{display:block;background:var(--sea);width:min(78%,37px);border-radius:4px 4px 0 0;opacity:.69}
+  .clients .client-day small{display:block;width:100%;height:26px;text-align:center;font-size:11px;line-height:25px;white-space:nowrap}
+  .clients .client-day:hover i,.clients .client-day[aria-pressed=true] i{opacity:1}
+  .clients .client-day[aria-pressed=true] i{background:var(--blue)}
+  .clients .client-day:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+  .clients .client-day[aria-pressed=true]{color:var(--ink);font-weight:700}
+  .clients .client-detail{border-top:1px solid var(--line);margin-top:4px;padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .clients .client-detail input{background:transparent;color:inherit;font:inherit;font-size:13px;border:1px solid var(--line);border-radius:8px;padding:5px 7px;max-width:100%}
+  .clients summary{cursor:pointer;color:var(--note);font-size:13px;margin:10px 0 0;list-style:revert}
+  .clients .client-plates{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .clients .client-plates>*{background:var(--track);border-radius:6px;font-size:12px;padding:4px 6px}
+  .clients a{color:inherit;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line)}
+  .clients a:hover{color:var(--blue);text-decoration-color:currentColor}
+  .clients .rank-row{display:grid;align-items:center;grid-template-columns:18px 110px minmax(28px,1fr) 43px 73px;gap:9px;min-height:30px}
+  .clients .rank-row span:first-child,.clients .rank-row span:last-child{text-align:right;color:var(--note);font-size:12px}
+  .clients .rank-row strong{font-weight:650;font-size:13px;white-space:nowrap}
+  .clients .rank-row b{font-size:13px;font-weight:650;text-align:right}
+  .clients .rank-track{height:10px;border-radius:4px;background:var(--track)}
+  .clients .rank-track i{display:block;background:var(--blue);height:10px;border-radius:4px}
+  .clients .rank-header{color:var(--note);font-size:12px;border-bottom:1px solid var(--line);margin:9px 0 4px}
+  .clients .rank-header span:nth-child(4){text-align:right}
+  .clients .rank-footer{border-top:1px solid var(--line);padding-top:10px;margin-top:6px}
+  .clients.inline-charts .client-panel + .client-panel{border-top:1px solid var(--line);padding-top:17px}
+  @media(min-width:1200px){.clients.in-app{grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}}
+  @media(max-width:575px){
+    .clients.in-app .client-panel{padding:12px}
+    .clients .rank-row{grid-template-columns:16px 94px minmax(14px,1fr) 28px 55px;gap:5px}
+    .clients .rank-row strong{font-size:12px}
+    .clients .rank-row span:last-child,.clients .rank-header{font-size:11px}
+    .clients h3{font-size:16px}
+  }
+  @media(max-width:360px){.clients .rank-row{grid-template-columns:14px 91px minmax(14px,1fr) 28px}.clients .rank-row span:last-child{display:none}}
+</style>
+<section class="clients <%= inlineChart?'inline-charts':'in-app mb-4' %>" id="pelanggan">
+  <div class="client-panel">
+    <header>
+      <h3>Pelanggan baru per hari</h3>
+      <strong><%= customers.newToday %> baru hari ini</strong>
+    </header>
+    <p><%= fmtDay(daily[0].day) %> – <%= fmtDay(latest.day,true) %> · <%= customers.newInRange %> plat pertama kali datang</p>
+    <div class="client-x">
+      <div class="client-bars" style="min-width:<%= daily.length * 21 %>px" role="group" aria-label="Pilih tanggal untuk melihat plat baru">
+        <% daily.forEach((d,i) => { %>
+          <button class="client-day" type="button" data-day="<%= d.day %>" aria-pressed="<%= d === latest %>"
+              title="<%= fmtDay(d.day,true) %> · <%= d.count %> baru · <%= d.returning %> kembali"
+              aria-label="<%= fmtDay(d.day,true) %>, <%= d.count %> pelanggan baru">
+            <b><%= d.count %></b><i style="height:<%= Math.max(2,Math.round(150*d.count/peak)) %>px"></i>
+            <small><%= daily.length <= 14 ? fmtDay(d.day) : d.day.slice(-2) %></small>
+          </button>
+        <% }) %>
+      </div>
+    </div>
+    <div class="client-detail">
+      <output id="clientResult" aria-live="polite"><strong><%= latest.count %> baru</strong> · <%= latest.returning %> kembali</output>
+      <input id="clientDate" type="date" aria-label="Tanggal kunjungan" value="<%= latest.day %>" min="<%= daily[0].day %>" max="<%= latest.day %>">
+    </div>
+    <details>
+      <summary>Plat pelanggan baru pada tanggal terpilih</summary>
+      <div class="client-plates" id="clientPlates"></div>
+    </details>
+    <p>Setiap plat dihitung baru satu kali, pada hari kunjungan pertamanya di seluruh riwayat. Tanggal mengikuti pembayaran dalam WITA.</p>
+  </div>
+  <div class="client-panel">
+    <header><h3>10 pelanggan paling sering mencuci</h3></header>
+    <p>Sejak <%= fmtDay(customers.earliest,true) %> · <%= customers.total %> plat unik</p>
+    <div class="rank-row rank-header"><span>#</span><span>Plat nomor</span><span></span><span>Cuci</span><span>Terakhir</span></div>
+    <% if (!top.length) { %><p>Belum ada pembayaran dengan plat kendaraan.</p><% } %>
+    <% top.forEach((r,i) => { %>
+    <div class="rank-row" title="Kunjungan terakhir <%= fmtDay(r.last,true) %>">
+        <span><%= i+1 %></span>
+        <strong><% if (inlineChart) { %><%= r.label %><% } else { %><a href="<%= toSales(r.plate) %>"><%= r.label %></a><% } %></strong>
+        <div class="rank-track" aria-hidden="true"><i style="width:<%= r.visits*100/top[0].visits %>%"></i></div>
+        <b><%= r.visits %>×</b>
+        <span><%= fmtDay(r.last) %></span>
+    </div>
+    <% }) %>
+    <p class="rank-footer">Jika jumlah cuci sama, kunjungan terbaru diutamakan, lalu urutan plat. Spasi dan tanda hubung diabaikan.</p>
+  </div>
+</section>
+<script>
+(() => {
+    const days = <%- JSON.stringify(daily).replace(/</g,'\\u003c') %>;
+    const container = document.querySelector('#pelanggan .client-x');
+    const bars = container.querySelectorAll('.client-day');
+    const picker = document.getElementById('clientDate');
+    const result = document.getElementById('clientResult');
+    const chips = document.getElementById('clientPlates');
+    const inline = <%= inlineChart %>;
+    let selected = bars[bars.length - 1];
+    function select(index) {
+        if (index < 0) return;
+        selected.setAttribute('aria-pressed','false');
+        selected = bars[index];
+        selected.setAttribute('aria-pressed','true');
+        const d = days[index];
+        picker.value = d.day;
+        const count = document.createElement('strong');
+        count.textContent = d.count + ' baru';
+        result.replaceChildren(count, ' · ' + d.returning + ' kembali');
+        chips.replaceChildren(...d.fresh.map(plate => {
+            const chip = document.createElement(inline ? 'span' : 'a');
+            if (!inline) chip.href = '/sales?search=' + encodeURIComponent(plate.replace(/ /g,''));
+            chip.textContent = plate;
+            return chip;
+        }));
+        if (!d.count) chips.textContent = 'Tidak ada plat baru.';
+        const x = selected.getBoundingClientRect().left - container.getBoundingClientRect().left;
+        if (x < 0 || x + selected.offsetWidth > container.clientWidth) {
+            container.scrollLeft += x - container.clientWidth / 2 + selected.offsetWidth / 2;
+        }
+    }
+    picker.addEventListener('change', () => select(days.findIndex(d => d.day === picker.value)));
+    bars.forEach((btn,i) => btn.addEventListener('click', () => select(i)));
+    select(days.length - 1);
+})();
+</script>

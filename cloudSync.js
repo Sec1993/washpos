@@ -53,21 +53,24 @@ async function downloadDb() {
 /**
  * Mengupload file pos.db lokal ke Supabase Storage.
  */
+function isCloudSyncAllowed() {
+    return Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.NODE_ENV === 'production' || process.env.FORCE_CLOUD_SYNC === 'true');
+}
+
 async function uploadDb() {
-    const isCloudSyncAllowed = process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.NODE_ENV === 'production' || process.env.FORCE_CLOUD_SYNC === 'true';
-    if (!isCloudSyncAllowed) {
+    if (!isCloudSyncAllowed()) {
         // Jangan timpa DB Supabase produksi saat testing / dev lokal di laptop
-        return;
+        return true;
     }
 
     if (isUploading) {
         hasPendingUpload = true;
-        return;
+        return false;
     }
 
     if (!fs.existsSync(DB_PATH)) {
         console.warn('[CloudSync] File pos.db lokal tidak ditemukan untuk di-upload.');
-        return;
+        return false;
     }
 
     isUploading = true;
@@ -82,17 +85,21 @@ async function uploadDb() {
                 'Content-Type': 'application/x-sqlite3',
                 'x-upsert': 'true'
             },
-            body: buffer
+            body: buffer,
+            signal: AbortSignal.timeout(20000)
         });
 
         if (res.ok) {
             const timeStr = new Date().toLocaleTimeString('id-ID', { timeZone: 'Asia/Makassar' });
             console.log(`[CloudSync] pos.db berhasil di-backup ke Supabase Storage (${buffer.length} bytes) [${timeStr} WITA]`);
+            return true;
         } else {
             console.error('[CloudSync] Gagal upload pos.db ke Supabase:', await res.text());
+            return false;
         }
     } catch (err) {
         console.error('[CloudSync] Error uploadDb:', err.message);
+        return false;
     } finally {
         isUploading = false;
         if (hasPendingUpload) {
@@ -128,6 +135,7 @@ function scheduleUpload(delayMs = 300) {
 }
 
 module.exports = {
+    isCloudSyncAllowed,
     downloadDb,
     uploadDb,
     uploadDbNow,

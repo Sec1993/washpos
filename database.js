@@ -84,6 +84,16 @@ function dbAllRaw(sql, params = []) {
  * Jalankan beberapa operasi tulis secara berurutan dalam satu transaksi SQLite atomik
  * yang dimutex di memori agar tidak saling menyela atau meninggalkan jurnal setengah jadi.
  */
+function queueTransaction(execute) {
+    const queued = txMutex.then(execute, execute);
+    txMutex = queued.catch(() => {});
+    return queued;
+}
+
+// Satu koneksi SQLite dapat melihat INSERT miliknya sebelum COMMIT.
+// Pembacaan untuk konfirmasi ulang harus menunggu transaksi penulis selesai.
+db.readCommitted = workFn => queueTransaction(() => workFn({ get: dbGetRaw, all: dbAllRaw }));
+
 db.runTransaction = function(workFn) {
     const execute = async () => {
         activeTransactionDepth += 1;
@@ -118,9 +128,7 @@ db.runTransaction = function(workFn) {
             }
         }
     };
-    const queued = txMutex.then(execute, execute);
-    txMutex = queued.catch(() => {});
-    return queued;
+    return queueTransaction(execute);
 };
 
 db.serialize(() => {
@@ -167,6 +175,19 @@ db.serialize(() => {
     db.run(`ALTER TABLE workers ADD COLUMN off_day TEXT DEFAULT ''`, (err) => {});
     db.run(`UPDATE workers SET off_day = '' WHERE off_day IS NULL`);
 
+    // Pekerjaan terbuka belum memiliki penjualan, jurnal, voucher, atau komisi.
+    // Simpan status akhir agar kiriman ulang tidak membuka pekerjaan yang sudah ditutup.
+    db.run(`CREATE TABLE IF NOT EXISTS wash_orders (
+        id TEXT PRIMARY KEY NOT NULL,
+        details TEXT NOT NULL,
+        opened_by TEXT NOT NULL,
+        opened_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','paid','cancelled','void')),
+        sale_id INTEGER UNIQUE,
+        closed_by TEXT,
+        closed_at DATETIME
+    )`);
+    db.run("CREATE INDEX IF NOT EXISTS idx_wash_open ON wash_orders(status, opened_at)");
     // 4. Sales table
     db.run(`CREATE TABLE IF NOT EXISTS sales (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

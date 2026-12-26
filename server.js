@@ -9,6 +9,9 @@ const fs = require('fs');
 const multer = require('multer');
 const db = require('./database');
 const cloudSync = require('./cloudSync');
+const orders = require('./washOrders')(db, cloudSync);
+const { plateKey, plateKeys, customerStats } = require('./customers');
+const readRows = require('node:util').promisify(db.all.bind(db));
 const telegram = require('./telegram');
 
 const app = express();
@@ -21,6 +24,7 @@ const VOUCHER_COMMISSION = 4000; // Komisi flat per layanan untuk transaksi vouc
 const DISCOUNT_ACCOUNT = 'Diskon Penjualan';
 
 const expressLayouts = require('express-ejs-layouts');
+const { escapeXML: escapeHtml } = require('ejs');
 
 // Setup Middleware
 app.use(express.urlencoded({ extended: true }));
@@ -110,6 +114,10 @@ function requireOwner(req, res, next) {
 }
 
 function requireAdminOrOwner(req, res, next) {
+    if (req.get('X-WashPOS-Queue') === '1' &&
+        (!req.session.user || String(req.session.user.id) !== req.get('X-WashPOS-User'))) {
+        return res.status(401).json({ error: 'Masuk kembali dengan akun kasir yang sama untuk melanjutkan.' });
+    }
     if (!req.session.user) return res.redirect('/login');
     if (activeLogins[req.sessionID]) activeLogins[req.sessionID].lastSeen = new Date().toISOString();
     if (req.session.user.role === 'owner' || req.session.user.role === 'admin') {
@@ -131,7 +139,7 @@ function isValidName(name, min=2) {
     return typeof name === 'string' && name.trim().length >= min && name.trim().length <= 50;
 }
 function isValidPlat(plat){
-    return typeof plat === 'string' && /^[A-Z0-9 -,/&]{2,150}$/i.test(plat.trim());
+    return typeof plat === 'string' && /^[A-Z0-9 .,/&-]{2,150}$/i.test(plat.trim());
 }
 
 // Multer setup untuk upload foto nota pengeluaran & bukti pembayaran QRIS
@@ -182,7 +190,8 @@ async function uploadToSupabase(filePath, remoteFileName, mimeType) {
                 'Content-Type': mimeType || 'image/jpeg',
                 'x-upsert': 'true'
             },
-            body: fileBuffer
+            body: fileBuffer,
+            signal: AbortSignal.timeout(20000)
         });
 
         if (!res.ok) {
@@ -856,7 +865,7 @@ app.get('/', requireLogin, async (req, res) => {
 
             const [
                 lowStock, journals, todaySales, bulanSales, todayExp, sCountRow, eCountRow, bulanExp,
-                sTren, eTren, hRows, payRows, workerRows, svcRows
+                sTren, eTren, hRows, payRows, workerRows, svcRows, customerRows, serviceTypes
             ] = await Promise.all([
                 new Promise(r => db.all("SELECT * FROM inventory WHERE COALESCE(min_stock,5) > 0 AND stock <= COALESCE(min_stock,5) ORDER BY stock ASC", (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT * FROM journals", (e, rows) => r(rows || []))),
@@ -871,8 +880,14 @@ app.get('/', requireLogin, async (req, res) => {
                 new Promise(r => db.all(`SELECT strftime('%H', datetime(date, '+8 hours')) as jam, ${UNIT_COUNT_SQL} as count FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY jam ORDER BY jam ASC`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all(`SELECT COALESCE(akun_kas, 'Kas Kecil') as akun, COUNT(*) as count, ${UNIT_COUNT_SQL} as units, COALESCE(SUM(price), 0) as total FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?) GROUP BY akun`, [dateFilter], (e, rows) => r(rows || []))),
                 new Promise(r => db.all("SELECT sc.worker_name, COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as motor, COALESCE(SUM(sc.price), 0) as omzet, COALESCE(SUM(sc.commission), 0) as komisi FROM sale_commissions sc WHERE date(datetime(sc.date, '+8 hours')) >= date(?) GROUP BY sc.worker_name ORDER BY motor DESC", [dateFilter], (e, rows) => r(rows || []))),
-                new Promise(r => db.all("SELECT service_name, price FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [dateFilter], (e, rows) => r(rows || [])))
+                new Promise(r => db.all("SELECT service_name, price FROM sales WHERE date(datetime(date, '+8 hours')) >= date(?)", [dateFilter], (e, rows) => r(rows || []))),
+                readRows("SELECT license_plate, service_name, date(date,'+8 hours') day FROM sales"),
+                readRows('SELECT name,is_addon FROM services')
             ]);
+            const byService = new Map(serviceTypes.map(s => [s.name, s]));
+            const washes = customerRows.filter(row => (row.service_name || '').split(',').some(name =>
+                isMainWashService(name.trim(), byService.get(name.trim()))));
+            const customers = customerStats(washes, today, dateFilter);
 
             // Hitung saldo Kas, QRIS, & Bank
             let kasBesar = 0, kasKecil = 0, qrisSaldo = 0, bankSaldo = 0;
@@ -949,6 +964,7 @@ app.get('/', requireLogin, async (req, res) => {
                 // Data Analitik & Grafik
                 range,
                 rangeLabel,
+                customers,
                 totalOmzetRange,
                 totalTrxRange,
                 totalExpRange,
@@ -972,7 +988,13 @@ app.get('/', requireLogin, async (req, res) => {
 });
 
 // Routes - Sales (Phase 3 formal: filter tanggal, search, pagination + kas kecil + akun dinamis)
-app.get('/sales', requireAdminOrOwner, (req, res) => {
+app.get('/sales/orders', requireAdminOrOwner, async (req, res) => {
+    res.json({ orders: await orders.list() });
+});
+app.post('/sales/orders/:id/cancel', requireAdminOrOwner, orders.cancel);
+
+app.get('/sales', requireAdminOrOwner, async (req, res) => {
+    res.locals.openOrders = await orders.list();
     const { from, to, search, page, limit } = req.query;
     const pageNum = Math.max(1, parseInt(page) || 1);
     const limitNum = Math.min(50, Math.max(5, parseInt(limit) || 10));
@@ -984,8 +1006,11 @@ app.get('/sales', requireAdminOrOwner, (req, res) => {
     if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
     if (search && String(search).trim()) {
         const s = `%${String(search).trim()}%`;
-        where.push("(customer_name LIKE ? OR license_plate LIKE ? OR COALESCE(motor_name, '') LIKE ? OR service_name LIKE ? OR worker_name LIKE ?)");
-        params.push(s, s, s, s, s);
+        const key = plateKey(search);
+        where.push(`(customer_name LIKE ? OR license_plate LIKE ? OR COALESCE(motor_name, '') LIKE ?
+            OR service_name LIKE ? OR worker_name LIKE ?
+            OR REPLACE(REPLACE(REPLACE(UPPER(license_plate),' ',''),'-',''),'.','') LIKE ?)`);
+        params.push(s, s, s, s, s, key ? '%' + key + '%' : s);
     }
     const whereClause = where.length ? "WHERE " + where.join(" AND ") : "";
 
@@ -1030,7 +1055,25 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
     { name: 'promo_photo_fallback', maxCount: 1 },
     { name: 'voucher_photo', maxCount: 1 },
     { name: 'voucher_photo_fallback', maxCount: 1 }
-]), (req, res) => {
+]), async (req, res) => {
+    if (!req.body) return res.status(400).send('Data penjualan wajib diisi.');
+    res.once('finish', () => {
+        const id = String(req.body.client_tx_id || '');
+        const ref = /^[\w-]{1,80}$/.test(id) ? id : '-';
+        console.log(`[Penjualan] ${req.body.intent === 'start' ? 'mulai' : 'bayar'} ${ref} HTTP ${res.statusCode}`);
+    });
+    function cleanupFiles() {
+        for (const file of Object.values(req.files || {}).flat()) {
+            if (file.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+        }
+    }
+    try {
+        if (!await orders.prepare(req, res, cleanupFiles)) return;
+    } catch (err) {
+        cleanupFiles();
+        return orders.fail(res, err);
+    }
+    const starting = req.body.intent === 'start';
     const { customer_name, license_plate, worker_name, akun_kas } = req.body;
     // dukung multi layanan: service_names bisa array, atau service_name single (backward compat)
     let serviceNames = req.body.service_names || req.body.service_name;
@@ -1051,13 +1094,11 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
     const promoFile = (req.files && ((req.files['promo_photo'] && req.files['promo_photo'][0]) || (req.files['promo_photo_fallback'] && req.files['promo_photo_fallback'][0]))) || null;
     const voucherFile = (req.files && ((req.files['voucher_photo'] && req.files['voucher_photo'][0]) || (req.files['voucher_photo_fallback'] && req.files['voucher_photo_fallback'][0]))) || null;
 
-    function cleanupFiles() {
-        if (qrisFile && qrisFile.path) { try { fs.unlinkSync(qrisFile.path); } catch(e){} }
-        if (promoFile && promoFile.path) { try { fs.unlinkSync(promoFile.path); } catch(e){} }
-        if (voucherFile && voucherFile.path) { try { fs.unlinkSync(voucherFile.path); } catch(e){} }
+    if (starting && (isPromoGrab || isVoucher || qrisFile || promoFile || voucherFile || akun_kas)) {
+        cleanupFiles();
+        return res.status(400).send('Pilih promo dan metode pembayaran saat pelanggan membayar.');
     }
-
-    if (!isValidName(customer_name,2) || !isValidPlat(license_plate) || serviceNames.length===0 || !worker_name) {
+    if (!isValidName(customer_name,2) || !isValidPlat(license_plate) || !plateKeys(license_plate).length || serviceNames.length===0 || typeof worker_name !== 'string' || !worker_name.trim()) {
         cleanupFiles();
         return res.status(400).send('Validasi gagal: Nama (≥2) / Plat alfanumerik 2-150 (contoh: DD 1234 ABC atau DD 1234 AB / DD 5678 CD) / Pekerja wajib & pilih minimal 1 layanan. <a href="/sales">Kembali</a>');
     }
@@ -1088,18 +1129,23 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
 
     // validasi akun kas: penjualan hanya Kas Kecil & QRIS
     db.all("SELECT name, type FROM accounts WHERE name='Kas Kecil' OR type='QRIS'", (e, accRows)=>{
+        if (e) { cleanupFiles(); return orders.fail(res, e); }
         const accMap = new Map((accRows||[]).map(r=>[r.name, r.type]));
-        if (!accMap.has(kasAkun)) kasAkun='Kas Kecil';
+        if (!starting && ((!String(akun_kas || '').trim() && (req.body.intent || req.body.order_id)) || !accMap.has(kasAkun))) {
+            cleanupFiles();
+            return res.status(400).send('Pilih metode pembayaran yang tersedia.');
+        }
 
         const isQris = accMap.get(kasAkun) === 'QRIS' || kasAkun.toLowerCase().includes('qris');
 
         db.all('SELECT name, price, commission, is_addon FROM services WHERE isActive=1', async (e, rows)=>{
+            if (e) { cleanupFiles(); return orders.fail(res, e); }
             const serviceMap = new Map((rows||[]).map(r=>[r.name, r]));
             const validNames = new Set((rows||[]).map(r=>r.name));
             const invalid = serviceNames.filter(n=>!validNames.has(n));
             if (invalid.length>0) {
                 cleanupFiles();
-                return res.status(400).send('Validasi gagal: Layanan tidak valid: '+invalid.join(', ')+' <a href="/sales">Kembali</a>');
+                return res.status(400).send('Layanan tidak tersedia. Periksa daftar layanan di Master.');
             }
 
             // Validasi bisnis: Cek batasan paket cuci motor per transaksi (Maksimal sesuai jumlah motor)
@@ -1132,6 +1178,27 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
             if (motorWorkers.length > 0 && cuciMotorServices.length !== motorWorkers.length) {
                 cleanupFiles();
                 return res.status(400).send(`Validasi gagal: Jumlah paket cuci (${cuciMotorServices.length}) harus sesuai dengan jumlah motor (${motorWorkers.length}). <a href="/sales">Kembali</a>`);
+            }
+
+            if (starting) {
+                const multi = effectiveMotorCount > 1;
+                const keys = plateKeys(license_plate);
+                if (keys.length !== effectiveMotorCount || cuciMotorServices.length !== effectiveMotorCount ||
+                    (multi && (motorWorkers.length !== effectiveMotorCount || motorPlats.length !== effectiveMotorCount ||
+                        motorPlats.some((p, i) => typeof p !== 'string' || plateKey(p) !== keys[i]) ||
+                        motorWorkers.some(w => typeof w !== 'string' || !w.trim())))) {
+                    return res.status(400).send('Isi plat yang berbeda, paket cuci, dan pencuci untuk setiap motor.');
+                }
+                const details = {
+                    customer_name, license_plate, worker_name, phone: String(req.body.phone || '').slice(0, 20),
+                    motor_count: effectiveMotorCount, motor_name: String(req.body.motor_name || '').slice(0, 180),
+                    service_names: serviceNames, motor_workers: motorWorkers, motor_plats: motorPlats, motor_names: motorNames,
+                    addon_worker: req.body.addon_worker || '',
+                    subtotal: serviceNames.reduce((sum, name) => sum + Number(serviceMap.get(name).price), 0)
+                };
+                try {
+                    return await orders.start(res, req.body.client_tx_id.trim(), details, admin_name);
+                } catch (err) { return orders.fail(res, err); }
             }
 
             // Hitung total komisi pencuci.
@@ -1186,30 +1253,43 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                 return res.status(400).send('Validasi gagal: Transaksi QRIS WAJIB melampirkan foto bukti pembayaran! <a href="/sales">Kembali</a>');
             }
 
-            let photoUrl = null;
+            // Hanya bersihkan unggahan dari permintaan ini yang tidak jadi dipakai.
+            let photoUrl = null, promoPhotoUrl = null, voucherPhotoUrl = null;
+            function discardProofs() {
+                cleanupFiles();
+                for (const url of [photoUrl, promoPhotoUrl, voucherPhotoUrl]) {
+                    if (url?.startsWith('https://')) void deleteFromSupabaseByUrl(url);
+                }
+            }
+            // Bukti yang hanya tersimpan di disk Render bisa hilang setelah restart.
+            function pendingPhoto() {
+                discardProofs();
+                return res.status(503).json({ error: 'Foto belum tersimpan di cloud. Pengiriman akan diulang.' });
+            }
             if (qrisFile) {
                 photoUrl = '/uploads/' + qrisFile.filename;
                 const remoteName = 'qris/' + qrisFile.filename;
                 const cloudUrl = await uploadToSupabase(qrisFile.path, remoteName, qrisFile.mimetype);
                 if (cloudUrl) photoUrl = cloudUrl;
+                else if (cloudSync.isCloudSyncAllowed()) return pendingPhoto();
             }
 
-            let promoPhotoUrl = null;
             if (isPromoGrab && promoFile) {
                 promoPhotoUrl = '/uploads/' + promoFile.filename;
                 const remoteName = 'promo/' + promoFile.filename;
                 const cloudUrl = await uploadToSupabase(promoFile.path, remoteName, promoFile.mimetype);
                 if (cloudUrl) promoPhotoUrl = cloudUrl;
+                else if (cloudSync.isCloudSyncAllowed()) return pendingPhoto();
             } else if (promoFile && promoFile.path) {
                 try { fs.unlinkSync(promoFile.path); } catch (e) {}
             }
 
-            let voucherPhotoUrl = null;
             if (isVoucher && voucherFile) {
                 voucherPhotoUrl = '/uploads/' + voucherFile.filename;
                 const remoteName = 'voucher/' + voucherFile.filename;
                 const cloudUrl = await uploadToSupabase(voucherFile.path, remoteName, voucherFile.mimetype);
                 if (cloudUrl) voucherPhotoUrl = cloudUrl;
+                else if (cloudSync.isCloudSyncAllowed()) return pendingPhoto();
             } else if (voucherFile && voucherFile.path) {
                 try { fs.unlinkSync(voucherFile.path); } catch (e) {}
             }
@@ -1230,6 +1310,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                 }
             }
 
+            let committed = false;
             try {
                 const txDate = getCurrentUtcSqlTimestamp();
                 const phoneNum = String(req.body.phone || '').trim();
@@ -1241,13 +1322,9 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                 const journalDesc = `Pendapatan Jasa Cuci - Plat: ${license_plate} ${layananDesc}${promoDesc} → ${kasAkun}`;
 
                 const txResult = await db.runTransaction(async (tx) => {
-                    if (clientTxId) {
-                        const existingByTx = await tx.get("SELECT id FROM sales WHERE client_tx_id = ? LIMIT 1", [clientTxId]);
-                        if (existingByTx) {
-                            return { id: existingByTx.id, deduplicated: true };
-                        }
-                    }
-                    const recentDup = await tx.get(
+                    const previousId = await orders.guardPayment(tx, req.body, clientTxId);
+                    if (previousId) return { id: previousId, deduplicated: true };
+                    const recentDup = !req.body.order_id && await tx.get(
                         `SELECT id FROM sales
                          WHERE LOWER(TRIM(customer_name)) = LOWER(TRIM(?))
                            AND UPPER(TRIM(license_plate)) = UPPER(TRIM(?))
@@ -1260,6 +1337,9 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                         [customer_name, license_plate, service_name, salePrice, finalWorkerName, kasAkun, txDate]
                     );
                     if (recentDup) {
+                        if (req.body.intent === 'pay') {
+                            throw Object.assign(new Error(`Transaksi serupa sudah tersimpan. Periksa struk #${recentDup.id}.`), { statusCode: 409 });
+                        }
                         return { id: recentDup.id, deduplicated: true };
                     }
 
@@ -1354,22 +1434,20 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                         });
                     }
 
+                    await orders.finish(tx, req.body.order_id, newSaleId, admin_name);
                     return { id: newSaleId, deduplicated: false };
                 });
 
+                committed = true;
                 if (txResult.deduplicated) {
-                    cleanupFiles();
+                    discardProofs();
                     console.log(`[POST /sales] Duplikat dicegah -> redirect ke /receipt/${txResult.id}`);
-                    return res.redirect('/receipt/' + txResult.id);
                 }
-
-                try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Sales] uploadDbNow error:', e.message); }
-                res.redirect('/receipt/' + txResult.id);
+                await orders.confirm(res, { saleId: txResult.id, duplicate: txResult.deduplicated });
             } catch (err) {
                 console.error('[POST /sales transaction error]', err);
-                cleanupFiles();
-                const statusCode = err && err.statusCode ? err.statusCode : 500;
-                return res.status(statusCode).send(`Gagal menyimpan transaksi penjualan: ${err.message} <a href="/sales">Kembali</a>`);
+                if (!committed) discardProofs();
+                return orders.fail(res, err);
             }
         });
     });
@@ -1377,7 +1455,7 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
 
 // Hapus / batalkan transaksi penjualan (Khusus Owner - aman dengan jurnal reversal)
 app.post('/sales/delete', requireOwner, async (req, res) => {
-    const saleId = parseInt(req.body.id, 10);
+    const saleId = parseInt(req.body?.id, 10);
     if (!saleId || isNaN(saleId)) {
         return res.status(400).send('Validasi gagal: ID transaksi tidak valid. <a href="/sales">Kembali</a>');
     }
@@ -1421,6 +1499,7 @@ app.post('/sales/delete', requireOwner, async (req, res) => {
                 );
             }
             await tx.run("DELETE FROM sale_commissions WHERE sale_id = ?", [sale.id]);
+            await orders.voidSale(tx, sale, req.session.user.username);
             await tx.run("DELETE FROM sales WHERE id = ?", [sale.id]);
             return sale;
         });
@@ -2633,6 +2712,7 @@ app.post('/master/reset-transactions', requireOwner, (req, res) => {
             }
 
             db.run("DELETE FROM sales");
+            db.run("DELETE FROM wash_orders");
             db.run("DELETE FROM sale_commissions");
             db.run("DELETE FROM expenses");
             db.run("DROP TRIGGER IF EXISTS no_delete_journal");
