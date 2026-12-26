@@ -4,8 +4,8 @@
         <button type="button" class="btn btn-sm btn-outline-info text-dark fw-bold" data-bs-toggle="modal" data-bs-target="#modalTelegramReport">
             ✈️ Tutup Kasir / Telegram
         </button>
-        <a href="/kas/kecil" class="badge bg-success fs-6 text-decoration-none" title="Klik lihat history Kas Kecil">Kas Kecil: Rp <%= kasKecil.toLocaleString('id-ID') %></a>
-        <a href="/kas/qris" class="badge bg-warning text-dark fs-6 text-decoration-none" title="Klik lihat history QRIS untuk closing">📱 QRIS: Rp <%= (typeof qrisSaldo !== 'undefined' ? qrisSaldo : 0).toLocaleString('id-ID') %> • History Closing</a>
+        <a href="/kas/kecil" class="badge bg-success fs-6 text-decoration-none" title="Lihat riwayat Kas Kecil">Kas Kecil: Rp <%= kasKecil.toLocaleString('id-ID') %></a>
+        <a href="/kas/qris" class="badge bg-warning text-dark fs-6 text-decoration-none" title="Lihat riwayat QRIS">QRIS: Rp <%= qrisSaldo.toLocaleString('id-ID') %></a>
     </div>
 </div>
 <style>

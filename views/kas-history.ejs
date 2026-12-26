@@ -1,0 +1,162 @@
+<%
+const rupiah = n => 'Rp ' + Number(n || 0).toLocaleString('id-ID');
+const dateLabel = d => new Date(d + 'T00:00:00Z').toLocaleDateString('id-ID', {day:'numeric', month:'short', year:'numeric', timeZone:'UTC'});
+const period = from && to ? (from === to ? dateLabel(from) : dateLabel(from) + ' – ' + dateLabel(to))
+    : from ? 'Sejak ' + dateLabel(from) : to ? 'Sampai ' + dateLabel(to) : 'Semua tanggal';
+const route = qris ? '/kas/qris' : '/kas/kecil';
+const tab = ledger ? 'mutasi' : 'penjualan';
+const link = (options={}, path=route) => path + '?' + new URLSearchParams({from, to, limit, tab, ...options});
+const sections = [
+    ['Saldo awal', balance.opening, 'opening', 'M2 6h18v13H2z M2 6l14-4v4 M14 11h7v4h-7z'],
+    ['Uang masuk', balance.incoming, 'in', 'M12 3v14 M6 11l6 6 6-6 M4 21h16'],
+    ['Uang keluar', balance.outgoing, 'out', 'M12 17V3 M6 9l6-6 6 6 M4 21h16'],
+    ['Saldo akhir', balance.closing, 'closing', 'M3 6h18v13H3z M3 10h18 M7 15h4']
+];
+%>
+<link rel="stylesheet" href="/cash-history.css">
+<section class="history <%= qris ? 'qr' : 'cash' %>">
+    <div class="history-head">
+        <div>
+            <a href="/sales" class="back-link">← Penjualan</a>
+            <h1>Riwayat <%= qris ? 'QRIS' : 'Kas Kecil' %></h1>
+        </div>
+        <nav class="accounts" aria-label="Pilih akun">
+            <a href="<%= link({},'/kas/kecil') %>" class="cash-link" aria-current="<%= !qris %>">Kas Kecil</a>
+            <a href="<%= link({},'/kas/qris') %>" class="qr-link" aria-current="<%= qris %>">QRIS</a>
+        </nav>
+    </div>
+
+    <div class="history-box criteria">
+        <div class="presets">
+            <% for (const [label,date] of [['Hari ini',today],['Kemarin',yesterday],['Semua','']]) { %>
+                <a aria-current="<%= from === date && to === date %>" href="<%= link({from:date,to:date}) %>"><%= label %></a>
+            <% } %>
+        </div>
+        <form action="<%= route %>" method="get">
+            <input type="hidden" name="tab" value="<%= tab %>">
+            <input type="hidden" name="limit" value="<%= limit %>">
+            <label>Dari<input type="date" name="from" value="<%= from %>" class="form-control form-control-sm"></label>
+            <label>Sampai<input type="date" name="to" value="<%= to %>" class="form-control form-control-sm"></label>
+            <button class="apply" type="submit">Terapkan</button>
+        </form>
+    </div>
+    <div class="period-line">
+        <span><%= period %> · WITA</span>
+        <% if (to && to < today) { %><span>Saldo saat ini <strong><%= rupiah(balance.currentBalance) %></strong></span><% } %>
+    </div>
+    <div class="history-totals">
+        <% sections.forEach(([label,amount,kind,icon]) => { %>
+            <div class="history-box metric <%= kind %>">
+                <div><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="<%= icon %>"/></svg><%= label %></div>
+                <strong><%= rupiah(amount) %></strong>
+            </div>
+        <% }) %>
+    </div>
+
+    <div class="history-box records">
+        <div class="record-head">
+            <nav aria-label="Jenis riwayat">
+                <a href="<%= link({tab:'penjualan'}) %>" aria-current="<%= !ledger %>">Penjualan <span><%= salesSummary.transactions %></span></a>
+                <a href="<%= link({tab:'mutasi'}) %>" aria-current="<%= ledger %>">Mutasi <span><%= balance.movements %></span></a>
+            </nav>
+            <div class="sales-total">Total penjualan <strong><%= rupiah(salesSummary.nominal) %></strong></div>
+        </div>
+        <div class="history-caption">
+            <% if (ledger) { %>
+                Saldo per baris dihitung setelah setiap mutasi, termasuk transfer dan pembatalan.
+            <% } else { %>
+                <strong><%= salesSummary.transactions %> transaksi</strong><% if (salesSummary.free) { %>, termasuk <%= salesSummary.free %> struk gratis<% } %>.
+                <% if (qris) { %>Cocokkan <%= salesSummary.transactions - salesSummary.free %> pembayaran dengan aplikasi QRIS merchant.<% } else { %>Cocokkan saldo akhir dengan uang tunai di outlet.<% } %>
+                Transfer, modal dan pembatalan dapat dilihat di Mutasi.
+            <% } %>
+        </div>
+        <% if (!total) { %>
+            <div class="history-empty">Tidak ada <%= ledger ? 'mutasi' : 'penjualan' %> pada periode ini.</div>
+        <% } else { %>
+        <table class="history-list <%= ledger ? 'mutations' : 'receipts' %>" aria-label="<%= ledger ? 'Mutasi saldo' : 'Daftar penjualan' %>">
+            <thead>
+                <tr><th>Waktu (WITA)</th>
+                <% if (ledger) { %>
+                    <th>Keterangan</th><th class="money">Masuk</th><th class="money">Keluar</th><th class="money">Saldo</th>
+                <% } else { %>
+                    <th>Plat &amp; pelanggan</th><th>Layanan &amp; pencuci</th><th>Kasir</th><th class="money">Nominal</th><th class="money">Dokumen</th>
+                <% } %>
+                </tr>
+            </thead>
+            <tbody>
+                <% rows.forEach(row => { %>
+                <tr>
+                    <td class="stamp"><%= dateLabel(row.day) %><small><%= row.clock %></small></td>
+                    <% if (ledger) { %>
+                        <td class="description"><%= row.description %><% if(qris && row.account_type !== 'QRIS'){ %><small><%= row.account_type %></small><% } %></td>
+                        <td class="money plus <%= row.incoming?'':'zero' %>"><span class="compact-label">Masuk</span><%= row.incoming ? rupiah(row.incoming) : '—' %></td>
+                        <td class="money minus <%= row.outgoing?'':'zero' %>"><span class="compact-label">Keluar</span><%= row.outgoing ? rupiah(row.outgoing) : '—' %></td>
+                        <td class="money running"><span class="compact-label">Saldo</span><%= rupiah(row.running) %></td>
+                    <% } else { %>
+                        <td class="customer"><strong><%= row.license_plate %></strong><small><%= [row.motor_name,row.customer_name].filter(Boolean).join(' · ') %></small></td>
+                        <td class="service"><%= row.service_name %><small>Pencuci · <%= row.worker_name || '—' %></small></td>
+                        <td class="operator"><span class="compact-label">Kasir</span><%= row.admin_name || '—' %></td>
+                        <td class="money amount"><%= rupiah(row.price) %><% if(qris && row.akun_kas !== 'QRIS'){ %><small><%= row.akun_kas %></small><% } %></td>
+                        <td class="documents"><div>
+                            <% if(qris && row.photo){ %>
+                                <button type="button" data-photo="<%= row.photo %>" data-caption="<%= row.license_plate %> · <%= rupiah(row.price) %>" aria-label="Lihat bukti QRIS transaksi <%= row.id %>">Lihat bukti</button>
+                            <% } %>
+                            <a href="/receipt/<%= row.id %>">Struk #<%= row.id %></a>
+                        </div></td>
+                    <% } %>
+                </tr>
+                <% }) %>
+            </tbody>
+        </table>
+        <% if (!ledger && pages>1) { %>
+            <div class="page-subtotal">Penjualan di halaman ini <strong><%= rupiah(rows.reduce((sum,row)=>sum + Number(row.price || 0),0)) %></strong></div>
+        <% } %>
+        <% } %>
+        <div class="history-pager">
+            <form method="get" action="<%= route %>">
+                <input type="hidden" name="from" value="<%= from %>"><input type="hidden" name="to" value="<%= to %>">
+                <input type="hidden" name="tab" value="<%= tab %>">
+                <select name="limit" aria-label="Baris per halaman" onchange="this.form.submit()">
+                    <% for(const size of [10,20,50,100]) { %><option value="<%= size %>" <%= size===limit?'selected':'' %>><%= size %></option><% } %>
+                </select>
+                <span><%= total ? offset+1 : 0 %>–<%= offset+rows.length %> dari <%= total %></span>
+            </form>
+            <% if(pages > 1){ %>
+            <nav aria-label="Halaman riwayat">
+                <% const startPage = Math.max(1, Math.min(page-2,pages-4)); %>
+                <% if(page>1){ %><a href="<%= link({page:page-1}) %>" aria-label="Sebelumnya">‹</a><% } %>
+                <% if(startPage>1){ %><a href="<%= link({page:1}) %>" aria-label="Pertama">«</a><% } %>
+                <% for(let i=startPage; i<=Math.min(startPage+4,pages); i++){ %>
+                    <a href="<%= link({page:i}) %>" aria-current="<%= page===i %>"><%= i %></a>
+                <% } %>
+                <% if(startPage+4<pages){ %><a href="<%= link({page:pages}) %>" aria-label="Terakhir">»</a><% } %>
+                <% if(page<pages){ %><a href="<%= link({page:page+1}) %>" aria-label="Berikutnya">›</a><% } %>
+            </nav>
+            <% } %>
+        </div>
+    </div>
+    <% if(user.role==='owner'){ %>
+    <div class="history-actions"><a href="/akun">Tambah modal / transfer</a><a href="/reports">Laporan</a></div>
+    <% } %>
+</section>
+<% if(qris && !ledger){ %>
+<dialog id="proofDialog" aria-label="Bukti pembayaran QRIS">
+    <form method="dialog"><strong>Bukti QRIS</strong><button type="submit" aria-label="Tutup">×</button></form>
+    <p></p>
+    <img alt="Foto bukti pembayaran QRIS">
+    <a target="_blank" rel="noopener noreferrer">Buka ukuran penuh</a>
+</dialog>
+<script>
+(() => {
+    const dialog = document.getElementById('proofDialog');
+    document.querySelectorAll('.history [data-photo]').forEach(button => {
+        button.addEventListener('click', () => {
+            dialog.querySelector('p').textContent = button.dataset.caption;
+            dialog.querySelector('img').src = button.dataset.photo;
+            dialog.querySelector('a').href = button.dataset.photo;
+            dialog.showModal();
+        });
+    });
+})();
+</script>
+<% } %>

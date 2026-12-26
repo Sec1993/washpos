@@ -11,6 +11,7 @@ const db = require('./database');
 const cloudSync = require('./cloudSync');
 const orders = require('./washOrders')(db, cloudSync);
 const { plateKey, plateKeys, customerStats } = require('./customers');
+const { cashHistory, QRIS_JOURNALS } = require('./cashHistory');
 const readRows = require('node:util').promisify(db.all.bind(db));
 const telegram = require('./telegram');
 
@@ -1020,7 +1021,7 @@ app.get('/sales', requireAdminOrOwner, async (req, res) => {
                 db.all("SELECT * FROM journals WHERE account_type IN ('Kas Kecil','Kas')", (e, kasRows)=>{
                     let kasKecil=0;
                     (kasRows||[]).forEach(j=> kasKecil+= j.debit - j.credit);
-                    db.all("SELECT * FROM journals WHERE account_type='QRIS'", (eQ, qrisRows)=>{
+                    db.all("SELECT * FROM journals WHERE " + QRIS_JOURNALS, (eQ, qrisRows)=>{
                         let qrisSaldo=0;
                         (qrisRows||[]).forEach(j=> qrisSaldo+= j.debit - j.credit);
                         db.get(`SELECT COUNT(*) as total FROM sales ${whereClause}`, params, (err, countRow) => {
@@ -4259,91 +4260,17 @@ app.post('/kas/transfer', requireOwner, async (req, res) => {
     }
 });
 
-app.get('/kas/kecil', requireAdminOrOwner, (req, res) => {
-    const { from, to, page, limit } = req.query;
-    const pageNum = Math.max(1, parseInt(page) || 1);
-    const limitNum = Math.min(100, Math.max(10, parseInt(limit) || 20));
-    let where = ["account_type IN ('Kas Kecil','Kas')"];
-    let params = [];
-    if (from) { where.push("date(datetime(date, '+8 hours')) >= date(?)"); params.push(from); }
-    if (to) { where.push("date(datetime(date, '+8 hours')) <= date(?)"); params.push(to); }
-    const whereClause = "WHERE " + where.join(" AND ");
-    db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) ASC, id ASC`, params, (e, all)=>{
-        db.get(`SELECT COUNT(*) as total FROM journals ${whereClause}`, params, (e, row)=>{
-            const total=row?row.total:0;
-            const totalPages=Math.max(1, Math.ceil(total/limitNum));
-            const safePage=Math.min(pageNum,totalPages);
-            const offset=(safePage-1)*limitNum;
-            db.all(`SELECT * FROM journals ${whereClause} ORDER BY datetime(date) DESC, id DESC LIMIT ? OFFSET ?`, [...params, limitNum, offset], (e, journals)=>{
-                let saldo=0;
-                (all||[]).forEach(j=> saldo+= j.debit - j.credit);
-                // running balance per row for history
-                const sorted=[...(all || [])].sort((a,b)=> (parseUtcTimestampMs(a.date) - parseUtcTimestampMs(b.date)) || (a.id - b.id));
-                let running=0;
-                const map=new Map();
-                sorted.forEach(j=>{
-                    running+= j.debit - j.credit;
-                    map.set(j.id, running);
-                });
-                const withSaldo=(journals || []).map(j=> ({...j, saldo: map.get(j.id)||0}));
-                res.render('kas-kecil', { journals: withSaldo, total, totalPages, currentPage: safePage, limit: limitNum, query:{from:from||'', to:to||''}, saldo });
-            });
-        });
-    });
-});
-
-app.get('/kas/qris', requireAdminOrOwner, (req, res) => {
-    const { from, to, page, limit } = req.query;
-    const pageNum = Math.max(1, parseInt(page) || 1);
-    const limitNum = Math.min(100, Math.max(10, parseInt(limit) || 20));
-    const todayStr = getWitaTime().toISOString().slice(0, 10);
-
-    // Kriteria pencarian sales QRIS (akun_kas QRIS atau tipe akun QRIS)
-    let whereSales = ["(s.akun_kas = 'QRIS' OR s.akun_kas IN (SELECT name FROM accounts WHERE type = 'QRIS'))"];
-    let paramsSales = [];
-    if (from) { whereSales.push("date(datetime(s.date, '+8 hours')) >= date(?)"); paramsSales.push(from); }
-    if (to) { whereSales.push("date(datetime(s.date, '+8 hours')) <= date(?)"); paramsSales.push(to); }
-    const whereClauseSales = "WHERE " + whereSales.join(" AND ");
-
-    // Saldo akumulasi QRIS dari journals (debit - credit)
-    db.get("SELECT COALESCE(SUM(debit - credit), 0) as saldoTotal FROM journals WHERE account_type = 'QRIS'", (eSaldo, rowSaldo) => {
-        const saldoTotal = rowSaldo ? rowSaldo.saldoTotal : 0;
-
-        // Total transaksi & total rupiah QRIS sesuai filter
-        db.get(`SELECT COUNT(*) as totalTrx, COALESCE(SUM(s.price), 0) as totalNominal FROM sales s ${whereClauseSales}`, paramsSales, (eCount, rowCount) => {
-            const totalTrx = rowCount ? rowCount.totalTrx : 0;
-            const totalNominal = rowCount ? rowCount.totalNominal : 0;
-            const totalPages = Math.max(1, Math.ceil(totalTrx / limitNum));
-            const safePage = Math.min(pageNum, totalPages);
-            const offset = (safePage - 1) * limitNum;
-
-            // Ambil daftar transaksi sales QRIS (paginated)
-            db.all(`SELECT s.* FROM sales s ${whereClauseSales} ORDER BY datetime(s.date) DESC, s.id DESC LIMIT ? OFFSET ?`, [...paramsSales, limitNum, offset], (eList, salesList) => {
-                
-                // Ambil juga mutasi penarikan / transfer keluar QRIS (jika ada)
-                let whereJournals = ["account_type = 'QRIS' AND credit > 0"];
-                let paramsJournals = [];
-                if (from) { whereJournals.push("date(datetime(date, '+8 hours')) >= date(?)"); paramsJournals.push(from); }
-                if (to) { whereJournals.push("date(datetime(date, '+8 hours')) <= date(?)"); paramsJournals.push(to); }
-                const whereClauseJ = "WHERE " + whereJournals.join(" AND ");
-
-                db.all(`SELECT * FROM journals ${whereClauseJ} ORDER BY datetime(date) DESC, id DESC LIMIT 10`, paramsJournals, (eTransfers, transferList) => {
-                    res.render('kas-qris', {
-                        sales: salesList || [],
-                        transfers: transferList || [],
-                        totalTrx,
-                        totalNominal,
-                        saldoTotal,
-                        totalPages,
-                        currentPage: safePage,
-                        limit: limitNum,
-                        todayStr,
-                        query: { from: from || '', to: to || '' }
-                    });
-                });
-            });
-        });
-    });
+app.get(['/kas/kecil', '/kas/qris'], requireAdminOrOwner, async (req, res, next) => {
+    const qris = req.path.replace(/\/$/, '') === '/kas/qris';
+    try {
+        const history = await db.readCommitted(tx => cashHistory(tx, qris, req.query, getWitaDateStr()));
+        res.render('kas-history', history);
+    } catch (err) {
+        if (err.statusCode === 400) {
+            return res.status(400).send(escapeHtml(err.message) + ' <a href="' + (qris ? '/kas/qris' : '/kas/kecil') + '">Kembali</a>');
+        }
+        next(err);
+    }
 });
 
 app.get('/api/service-price', requireAdminOrOwner, (req, res) => {

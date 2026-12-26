@@ -59,8 +59,8 @@
                         <li class="nav-item dropdown">
                             <a class="nav-link dropdown-toggle" href="#" id="navKasDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false">Kas</a>
                             <ul class="dropdown-menu shadow-sm" aria-labelledby="navKasDropdown">
-                                <li><a class="dropdown-item" href="/kas/kecil">Kas Kecil</a></li>
-                                <li><a class="dropdown-item" href="/kas/qris">History QRIS</a></li>
+                                <li><a class="dropdown-item" href="/kas/kecil">Riwayat Kas Kecil</a></li>
+                                <li><a class="dropdown-item" href="/kas/qris">Riwayat QRIS</a></li>
                             </ul>
                         </li>
                         <li class="nav-item"><a class="nav-link" href="/inventory">Stok</a></li>
@@ -214,7 +214,7 @@
         }
         // loading state untuk semua form submit (jangan kunci tombol jika validation/confirm dibatalkan)
         document.addEventListener('DOMContentLoaded', ()=>{
-            document.querySelectorAll('form:not(#saleForm)').forEach(f=>{
+            document.querySelectorAll('form:not(#saleForm):not([method="dialog"])').forEach(f=>{
                 f.addEventListener('submit', (e)=>{
                     if (e.defaultPrevented) return;
                     const btn=f.querySelector('button[type=submit]');

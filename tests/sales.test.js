@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { customerStats } = require('../customers');
 const createOrders = require('../washOrders');
+const { cashHistory } = require('../cashHistory');
 
 test('Pelanggan baru menggunakan riwayat penuh, satu kali per plat dan hari', () => {
     const stats = customerStats([
@@ -57,6 +58,55 @@ function fixture(t) {
     };
     return { orders, db, res, cloud };
 }
+
+test('Riwayat kas membawa saldo awal melewati tengah malam WITA dan pergantian halaman', async t => {
+    const { db } = fixture(t);
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO journals (date,account_type,debit) VALUES ('2026-12-25 15:59:59','Kas',100000)");
+        for (let i = 0; i < 11; i++) {
+            await tx.run("INSERT INTO journals (date,account_type,debit) VALUES ('2026-12-25 16:00:00','Kas Kecil',15000)");
+        }
+        await tx.run(`INSERT INTO journals (date,account_type,credit) VALUES
+            ('2026-12-26 15:59:59','Kas Kecil',20000), ('2026-12-26 16:00:00','Kas Kecil',5000)`);
+    });
+    const read = query => db.readCommitted(tx => cashHistory(tx, false, query, '2026-12-27'));
+    const query = { from:'2026-12-26', to:'2026-12-26', limit:'10', tab:'mutasi' };
+    const first = await read(query);
+    assert.deepEqual(first.balance, {
+        opening:100000, incoming:165000, outgoing:20000, closing:245000, currentBalance:240000, movements:12
+    });
+    assert.equal(first.rows[0].clock, '23:59:59');
+    assert.equal(first.rows[0].running, 245000);
+    const second = await read({ ...query, page:'2' });
+    assert.deepEqual(second.balance, first.balance);
+    assert.deepEqual(second.rows.map(row => row.running), [130000,115000]);
+    assert.equal(second.rows[1].clock, '00:00:00');
+    const empty = await read({ from:'2026-12-28' });
+    assert.equal(empty.balance.opening, 240000);
+    assert.equal(empty.balance.closing, 240000);
+    await assert.rejects(read({from:'2026-02-30'}), { statusCode:400 });
+    await assert.rejects(read({from:'2026-12-27', to:'2026-12-26'}), { statusCode:400 });
+});
+
+test('Riwayat QRIS mencakup akun QRIS lain dan memisahkan struk gratis dari mutasi', async t => {
+    const { db } = fixture(t);
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO accounts (name,type) VALUES ('QR Outlet','QRIS')");
+        await tx.run(`INSERT INTO sales (date,akun_kas,price) VALUES
+            ('2026-12-25 15:59:59','QRIS',10000), ('2026-12-25 16:00:00','QR Outlet',15000),
+            ('2026-12-26 00:00:00','QRIS',0), ('2026-12-26 00:00:00','Kas Kecil',20000)`);
+        await tx.run(`INSERT INTO journals (date,account_type,debit,credit) VALUES
+            ('2026-12-25 15:59:59','QRIS',10000,0), ('2026-12-25 16:00:00','QR Outlet',15000,0),
+            ('2026-12-26 01:00:00','QRIS',0,5000), ('2026-12-26 01:00:00','Kas Kecil',5000,0)`);
+    });
+    const history = await db.readCommitted(tx => cashHistory(tx, true,
+        {from:'2026-12-26', to:'2026-12-26'}, '2026-12-27'));
+    assert.deepEqual(history.salesSummary, { transactions:2, free:1, nominal:15000 });
+    assert.deepEqual(history.rows.map(row => row.price), [0,15000]);
+    assert.equal(history.balance.opening, 10000);
+    assert.equal(history.balance.outgoing, 5000);
+    assert.equal(history.balance.closing, 20000);
+});
 
 test('Kirim ulang sesudah cloud gagal dan dua kasir membayar pekerjaan yang sama', async t => {
     const { orders, db, res, cloud } = fixture(t);
