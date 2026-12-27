@@ -174,8 +174,6 @@
             </div>
         </div>
 
-        <%- include('customer-charts', { customers }) %>
-
         <!-- Baris 1: Grafik Tren Omzet vs Pengeluaran & Doughnut Layanan Terlaris -->
         <div class="row g-3 mb-4">
             <div class="col-lg-8">
@@ -215,7 +213,9 @@
             </div>
         </div>
 
-        <!-- Baris 2: Jam Sibuk & Metode Pembayaran / Leaderboard -->
+        <%- include('customer-charts', { customers }) %>
+
+        <!-- Jam Sibuk & Metode Pembayaran / Leaderboard -->
         <div class="row g-3">
             <div class="col-lg-6">
                 <div class="border rounded p-3 h-100 bg-white">
