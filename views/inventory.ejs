@@ -14,14 +14,75 @@
 
     const pencuciWorkers = (workers || []).filter(w => String(w.role || '').toLowerCase() === 'pencuci');
     const otherWorkers = (workers || []).filter(w => String(w.role || '').toLowerCase() !== 'pencuci');
+    function handoffButton(a) {
+        if (!isOwnerUser || a.category !== 'Peralatan' || a.holder_name === 'Outlet (Umum)') return;
 %>
+    <button type="button" class="btn btn-sm <%= a.pending ? 'btn-primary' : 'btn-outline-primary' %> py-0 px-2"
+        data-id="<%= a.id %>" data-version="<%= a.handoffVersion %>" data-stored="<%= a.stored ? '1' : '0' %>"
+        data-name="<%= a.item_name %> · <%= a.quantity %> <%= a.unit %>" data-holder="<%= a.holder_name %>"
+        data-motors="<%= a.currentMotors %>" onclick="openHandoff(this)"><%= a.pending ? 'Proses' : a.stored ? 'Kelola' : 'Tarik / Alihkan' %></button>
+<% }
+    function handoffHistory(moves) {
+        if (!isOwnerUser || !moves.length) return;
+%>
+    <details class="small mt-1">
+        <summary>Riwayat penarikan (<%= moves.length %>)</summary>
+        <% moves.forEach(m => { %>
+            <div class="border-top py-1 text-break">
+                <%= formatWitaDate(m.recorded_at) %> WITA · <%= m.recorded_by %><br>
+                <%= m.from_holder %> → <%= m.to_holder || (m.action === 'store' ? 'Bekas layak pakai' : 'Rusak / Buang') %>
+                · <%= m.motors_used %> motor
+            </div>
+        <% }) %>
+    </details>
+<% }
+    function pauseControls(a) {
+        const pause = a.paused && a.pauses[0];
+%>
+    <span class="d-inline-flex gap-1 flex-wrap" data-assignment-id="<%= a.id %>" data-started-at="<%= a.started_at %>"
+        data-version="<%= a.pauseVersion %>" data-name="<%= a.item_name %>" data-holder="<%= a.holder_name %>">
+        <button type="button" class="btn btn-sm py-0 px-2 <%= pause ? 'btn-success' : 'btn-outline-secondary' %>"
+            data-action="<%= pause ? 'resume' : 'pause' %>" onclick="openPauseModal(this)"><%= pause ? '▶ Lanjutkan' : '⏸ Jeda' %></button>
+        <% if (pause && isOwnerUser) { %>
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" data-action="correct"
+                data-effective-at="<%= new Date(Date.parse(pause.paused_at.replace(' ','T')+'Z') + 8*3600000).toISOString().slice(0,19) %>"
+                data-note="<%= pause.note %>" onclick="openPauseModal(this)">Ubah waktu jeda</button>
+        <% } %>
+    </span>
+    <% handoffButton(a); %>
+<% }
+    function pauseStatus(a) {
+        if (!a.paused) return;
+        const pause = a.pauses[0];
+%>
+    <div class="small text-break">
+        <span class="badge bg-warning text-dark">Dijeda</span> sejak <%= formatWitaDate(pause.paused_at) %> WITA
+        <% if (isOwnerUser) { %> · <strong><%= a.currentMotors %> motor</strong><% } %>
+        <% if (pause.note) { %><div class="text-muted"><%= pause.note %></div><% } %>
+    </div>
+<% }
+    function pauseHistory(pauses) {
+        if (!isOwnerUser || !pauses.length) return;
+%>
+    <details class="small mt-1">
+        <summary>Riwayat jeda (<%= pauses.length %>)</summary>
+        <% pauses.forEach(p => { %>
+            <div class="border-top py-1 text-break">
+                <%= formatWitaDate(p.paused_at) %> WITA oleh <%= p.paused_by %>
+                <% if (p.corrected_by) { %> (dikoreksi oleh <%= p.corrected_by %>)<% } %>
+                <% if (p.resumed_at) { %><br>Lanjut <%= formatWitaDate(p.resumed_at) %> WITA oleh <%= p.resumed_by %><% } %>
+                <% if (p.note) { %><div class="text-muted"><%= p.note %></div><% } %>
+            </div>
+        <% }) %>
+    </details>
+<% } %>
 
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
     <div>
         <h2 class="mb-0"><%= isOwnerUser ? 'Manajemen Stok, Pegangan Pencuci & Batas Pemakaian' : 'Manajemen Stok & Pegangan Perlengkapan Pencuci' %></h2>
         <small class="text-muted">
             <% if (isOwnerUser) { %>
-                Pantau stok gudang, pembagian alat tiap pencuci (Andika vs Asai), dan umur pemakaian berbanding jumlah motor
+                Pantau stok gudang, pembagian alat tiap pencuci, dan pemakaian bahan untuk seluruh outlet.
             <% } else { %>
                 Kelola stok gudang, pembagian alat tiap pencuci, serta penggantian perlengkapan rusak/habis
             <% } %>
@@ -52,6 +113,9 @@
             <div class="card-body py-2 px-3">
                 <small class="text-muted d-block">Unit / Pegangan Aktif</small>
                 <h4 class="mb-0 fw-bold text-success"><%= summary.activeAssignments %> Slot</h4>
+                <% if (summary.pausedAssignments) { %>
+                    <a class="badge bg-warning text-dark" href="#usage-<%= assignments.find(a => a.paused).id %>"><%= summary.pausedAssignments %> dijeda</a>
+                <% } %>
             </div>
         </div>
     </div>
@@ -76,6 +140,39 @@
     </div>
     <% } %>
 </div>
+
+<section id="returns" style="scroll-margin-top: 80px">
+<% if (returns.length) {
+    const waiting = returns.filter(a => a.pending);
+    const stored = returns.filter(a => a.stored);
+    const units = list => list.reduce((sum,a) => sum + a.quantity,0);
+%>
+<div class="card shadow-sm mb-4">
+    <div class="card-header bg-white d-flex flex-wrap align-items-center gap-2 py-3">
+        <h5 class="fw-bold mb-0 me-auto">Penarikan Barang Karyawan</h5>
+        <% if (waiting.length) { %><span class="badge bg-warning text-dark"><%= units(waiting) %> menunggu keputusan</span><% } %>
+        <% if (stored.length) { %><span class="badge bg-success"><%= units(stored) %> bekas layak pakai</span><% } %>
+    </div>
+    <div class="px-3 pt-2 small text-muted">Pemakaian dijeda setelah hari kerja terakhir. Barang bekas disimpan terpisah dari stok baru.</div>
+    <div class="card-body pt-1 pb-0">
+    <% [...waiting,...stored].forEach(a => { %>
+        <div class="row align-items-center gy-1 py-2 border-top mt-1" id="return-<%= a.id %>">
+            <div class="col-7 col-md-4">
+                <strong><%= a.item_name %></strong> <span class="text-nowrap">· <%= a.quantity %> <%= a.unit %></span>
+                <div class="small text-muted">Dari <%= a.holder_name %><%= isOwnerUser ? ' · ' + a.currentMotors + ' motor' : '' %></div>
+                <% handoffHistory(a.moves); pauseHistory(a.pauses); %>
+            </div>
+            <div class="col-5 col-md-3 text-end text-md-start">
+                <span class="badge text-wrap <%= a.stored ? 'bg-success' : 'bg-warning text-dark' %>"><%= a.stored ? 'Bekas layak pakai' : 'Dijeda otomatis' %></span>
+            </div>
+            <div class="col-7 col-md-3 small text-muted">Dijeda sejak<br><%= formatWitaDate(a.stoppedAt) %> WITA</div>
+            <div class="col-5 col-md-2 text-end"><% handoffButton(a); %></div>
+        </div>
+    <% }) %>
+    </div>
+</div>
+<% } %>
+</section>
 
 <!-- PERINGATAN BOROS 30 HARI TERAKHIR (KHUSUS OWNER) -->
 <% if (isOwnerUser && borosAlerts && borosAlerts.length > 0) { %>
@@ -176,17 +273,19 @@
                             <% } %>
                         </td>
                         <% washerComparison.washers.forEach(w => {
-                            const cell = r.byWasher[w.name] || { active: null, hist: null };
-                            const a = cell.active;
+                            const cell = r.byWasher[w.name] || { active: [], hist: null };
                             const h = cell.hist;
                         %>
                         <td>
-                            <% if (a) { %>
+                            <% if (cell.active.length) { cell.active.forEach((a,index) => { %>
+                                <% if (index) { %><hr><% } %>
                                 <div class="d-flex justify-content-between align-items-center mb-1">
-                                    <span class="badge bg-dark"><%= a.quantity %> <%= it.unit %> aktif</span>
-                                    <small class="text-muted">Sejak <%= formatWitaDate(a.started_at) %></small>
+                                    <span class="badge bg-dark"><%= a.quantity %> <%= it.unit %><%= a.paused ? '' : ' aktif' %></span>
+                                    <small class="text-muted">Sejak <%= formatWitaDate(a.inUseSince) %></small>
                                 </div>
-                                <% if (isOwnerUser) { %>
+                                <% handoffHistory(a.moves); %>
+                                <% pauseStatus(a); %>
+                                <% if (isOwnerUser && !a.paused) { %>
                                     <% if (a.effectiveTarget === 0) { %>
                                         <div class="small fw-bold text-info-emphasis mb-1">
                                             ⏳ Terpakai: <%= a.currentMotors %> motor
@@ -211,7 +310,7 @@
                                         </div>
                                     <% } %>
 
-                                    <% if (h) { %>
+                                    <% if (h && index === 0) { %>
                                         <div class="small text-muted border-top pt-1 mt-1">
                                             Riwayat <%= w.name %>: <strong><%= h.count %>x</strong> • rata² <strong><%= h.avgPerUnit %> motor/<%= it.unit %></strong>
                                             <% if (h.borosCount > 0) { %>
@@ -222,7 +321,9 @@
                                 <% } %>
 
                                 <div class="d-flex flex-wrap gap-1 mt-2">
+                                    <% pauseControls(a); if (!a.paused) { %>
                                     <button type="button" class="btn btn-sm <%= (isOwnerUser && (a.usageStatus === 'mendekati' || a.usageStatus === 'melewati')) ? 'btn-warning text-dark' : 'btn-outline-primary' %> py-0 px-2"
+                                        data-pause-version="<%= a.pauseVersion %>"
                                         data-assignment-id="<%= a.id %>"
                                         data-id="<%= it.id %>"
                                         data-name="<%= it.name %>"
@@ -230,6 +331,7 @@
                                         data-unit="<%= it.unit %>"
                                         data-stock="<%= it.stock %>"
                                         data-active-qty="<%= a.quantity %>"
+                                        data-started-at="<%= a.started_at %>"
                                         data-started-label="<%= formatWitaDate(a.started_at) %>"
                                         data-motors="<%= isOwnerUser ? a.currentMotors : '' %>"
                                         data-target="<%= isOwnerUser ? a.effectiveTarget : 0 %>"
@@ -238,10 +340,12 @@
                                         onclick="openFinishCycleModal(this)">
                                         🔄 Ganti
                                     </button>
-                                    <% if (isOwnerUser) { %>
+                                    <% } %>
+                                    <% if (isOwnerUser && !a.moves.length) { %>
                                     <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
                                         data-assignment-id="<%= a.id %>"
                                         data-item-name="<%= it.name %>"
+                                        data-category="<%= it.category %>"
                                         data-unit="<%= it.unit %>"
                                         data-holder="<%= a.holder_name %>"
                                         data-qty="<%= a.quantity %>"
@@ -252,7 +356,7 @@
                                     </button>
                                     <% } %>
                                 </div>
-                            <% } else { %>
+                            <% }); } else { %>
                                 <div class="text-center py-2">
                                     <small class="text-muted d-block mb-1">Belum pegang</small>
                                     <% if (isOwnerUser && h) { %>
@@ -261,6 +365,7 @@
                                     <button type="button" class="btn btn-sm btn-outline-success py-0 px-2"
                                         data-id="<%= it.id %>"
                                         data-name="<%= it.name %>"
+                                        data-category="<%= it.category %>"
                                         data-unit="<%= it.unit %>"
                                         data-stock="<%= it.stock %>"
                                         data-default-holder="<%= w.name %>"
@@ -284,8 +389,8 @@
 <div class="card shadow-sm mb-4">
     <div class="card-header bg-dark text-white d-flex flex-wrap justify-content-between align-items-center gap-2">
         <div>
-            <span class="fw-bold">📦 Daftar Stok Gudang & Semua Pemakaian Aktif</span>
-            <small class="d-block text-light opacity-75">Menampilkan stok tersimpan di gudang sekaligus unit yang sedang aktif dipakai oleh Outlet Umum maupun Pencuci</small>
+            <span class="fw-bold">📦 Stok Gudang & Pemakaian Barang</span>
+            <small class="d-block text-light opacity-75">Jeda menghentikan hitungan motor sementara. Stok gudang tetap sama.</small>
         </div>
         <div class="btn-group btn-group-sm" role="group" id="categoryFilterGroup">
             <button type="button" class="btn btn-light active" onclick="filterCategory('ALL', this)">Semua (<%= inventory.length %>)</button>
@@ -300,7 +405,7 @@
                     <tr>
                         <th>Perlengkapan</th>
                         <th>Stok Gudang</th>
-                        <th style="min-width: 310px;"><%= isOwnerUser ? 'Unit Aktif Dipakai & Progres Motor' : 'Unit Sedang Aktif Dipakai' %></th>
+                        <th style="min-width: 310px;"><%= isOwnerUser ? 'Pemakaian & Progres Motor' : 'Status Pemakaian' %></th>
                         <th class="text-end">Aksi</th>
                     </tr>
                 </thead>
@@ -328,6 +433,9 @@
                                 <%= item.stock %> <small class="fs-6 fw-normal text-dark"><%= item.unit %></small>
                             </div>
                             <small class="text-muted d-block">Min alert: <%= item.min_stock %></small>
+                            <% if (item.hasReturns) { %>
+                                <a href="#returns" class="small d-block"><%= item.stored_qty ? item.stored_qty + ' ' + item.unit + ' bekas layak pakai' : 'Menunggu penarikan' %></a>
+                            <% } %>
                             <% if (item.min_stock > 0 && item.stock <= 0) { %>
                                 <span class="badge bg-danger">Gudang Kosong</span>
                             <% } else if (item.min_stock > 0 && item.stock <= item.min_stock) { %>
@@ -342,20 +450,22 @@
                             <% if (!item.assignments || item.assignments.length === 0) { %>
                                 <span class="badge bg-light text-dark border mb-1">⚪ Belum Ada Unit Aktif Dipakai</span>
                                 <div class="small text-muted">
-                                    Klik <strong>▶️ Mulai Pakai / Bagikan</strong> untuk mulai menghitung motor (Outlet Umum atau Pencuci).
+                                    <%= item.category === 'Peralatan' ? 'Pilih pemegang saat membagikan alat.' : 'Pemakaian dihitung untuk semua motor outlet.' %>
                                 </div>
                             <% } else { %>
                                 <div class="d-flex flex-column gap-2">
                                     <% item.assignments.forEach(a => { %>
-                                    <div class="p-2 border rounded bg-light">
+                                    <div id="usage-<%= a.id %>" style="scroll-margin-top: 100px" class="p-2 border rounded <%= a.paused ? 'border-warning bg-warning-subtle' : 'bg-light' %>">
                                         <div class="d-flex flex-wrap justify-content-between align-items-center gap-1 mb-1">
                                             <div>
                                                 <span class="badge <%= a.holder_name === 'Outlet (Umum)' ? 'bg-dark' : 'bg-primary' %>"><%= a.holder_name %></span>
                                                 <strong class="small ms-1"><%= a.quantity %> <%= item.unit %></strong>
-                                                <small class="text-muted ms-1">• sejak <%= formatWitaDate(a.started_at) %></small>
+                                                <small class="text-muted ms-1">• sejak <%= formatWitaDate(a.inUseSince) %></small>
                                             </div>
-                                            <div class="d-flex gap-1">
+                                            <div class="d-flex flex-wrap gap-1">
+                                                <% pauseControls(a); if (!a.paused) { %>
                                                 <button type="button" class="btn btn-sm <%= (isOwnerUser && (a.usageStatus === 'mendekati' || a.usageStatus === 'melewati')) ? 'btn-warning text-dark' : 'btn-outline-primary' %> py-0 px-2"
+                                                    data-pause-version="<%= a.pauseVersion %>"
                                                     data-assignment-id="<%= a.id %>"
                                                     data-id="<%= item.id %>"
                                                     data-name="<%= item.name %>"
@@ -363,6 +473,7 @@
                                                     data-unit="<%= item.unit %>"
                                                     data-stock="<%= item.stock %>"
                                                     data-active-qty="<%= a.quantity %>"
+                                                    data-started-at="<%= a.started_at %>"
                                                     data-started-label="<%= formatWitaDate(a.started_at) %>"
                                                     data-motors="<%= isOwnerUser ? a.currentMotors : '' %>"
                                                     data-target="<%= isOwnerUser ? a.effectiveTarget : 0 %>"
@@ -371,10 +482,12 @@
                                                     onclick="openFinishCycleModal(this)">
                                                     🔄 Habis / Ganti
                                                 </button>
-                                                <% if (isOwnerUser) { %>
+                                                <% } %>
+                                                <% if (isOwnerUser && !a.moves.length) { %>
                                                 <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
                                                     data-assignment-id="<%= a.id %>"
                                                     data-item-name="<%= item.name %>"
+                                                    data-category="<%= item.category %>"
                                                     data-unit="<%= item.unit %>"
                                                     data-holder="<%= a.holder_name %>"
                                                     data-qty="<%= a.quantity %>"
@@ -387,7 +500,8 @@
                                             </div>
                                         </div>
 
-                                        <% if (isOwnerUser) { %>
+                                        <% pauseStatus(a); pauseHistory(a.pauses); handoffHistory(a.moves); %>
+                                        <% if (isOwnerUser && !a.paused) { %>
                                             <% if (a.effectiveTarget === 0) { %>
                                                 <div class="progress" style="height: 15px;">
                                                     <div class="progress-bar progress-bar-striped progress-bar-animated bg-info text-dark fw-bold" style="width: 100%; font-size: 0.72rem;">
@@ -416,15 +530,18 @@
                         </td>
                         <td class="text-end">
                             <div class="d-flex flex-wrap justify-content-end gap-1">
+                                <% if (item.category === 'Peralatan' || !item.assignments.length) { %>
                                 <button type="button" class="btn btn-sm btn-success fw-bold"
                                     data-id="<%= item.id %>"
+                                    data-category="<%= item.category %>"
                                     data-name="<%= item.name %>"
                                     data-unit="<%= item.unit %>"
                                     data-stock="<%= item.stock %>"
                                     data-default-holder="<%= item.category === 'Peralatan' && pencuciWorkers.length > 0 ? pencuciWorkers[0].name : 'Outlet (Umum)' %>"
                                     onclick="openStartUseModal(this)">
-                                    ▶️ Mulai / Bagikan
+                                    <%= item.category === 'Peralatan' ? '▶️ Mulai / Bagikan' : '▶️ Mulai Pakai' %>
                                 </button>
+                                <% } %>
                                 <button type="button" class="btn btn-sm btn-outline-secondary"
                                     data-id="<%= item.id %>"
                                     data-name="<%= item.name %>"
@@ -435,10 +552,12 @@
                                     onclick="openEditItemModal(this)">
                                     ✏️ Edit Item
                                 </button>
+                                <% if (!item.hasReturns && !item.hasTransfers) { %>
                                 <form action="/inventory/delete" method="POST" class="d-inline" data-confirm="Hapus barang <%= item.name %>? Stok <%= item.stock %> <%= item.unit %>, pegangan aktif, dan riwayat siklusnya akan dihapus." onsubmit="return confirm(this.dataset.confirm)">
                                     <input type="hidden" name="id" value="<%= item.id %>">
                                     <button type="submit" class="btn btn-sm btn-outline-danger">Hapus</button>
                                 </form>
+                                <% } %>
                             </div>
                         </td>
                     </tr>
@@ -528,7 +647,7 @@
                             <div class="row g-2">
                                 <div class="col-7">
                                     <label class="form-label small mb-1">Pemegang:</label>
-                                    <select name="holder_name" class="form-select form-select-sm">
+                                    <select name="holder_name" id="addHolder" class="form-select form-select-sm">
                                         <option value="Outlet (Umum)">Outlet (Umum)</option>
                                         <% if (pencuciWorkers.length > 0) { %>
                                             <option value="ALL_PENCUCI">👥 Semua Pencuci (masing-masing)</option>
@@ -570,7 +689,7 @@
                             <% inventory.forEach(item => { %>
                                 <option value="<%= item.id %>"
                                     data-active-qty="<%= item.active_qty %>">
-                                    <%= item.name %> (gudang: <%= item.stock %> <%= item.unit %><%= item.active_qty > 0 ? ', aktif dipakai: ' + item.active_qty : '' %>)
+                                    <%= item.name %> (gudang: <%= item.stock %> <%= item.unit %><%= item.active_qty > 0 ? ', aktif dipakai: ' + item.active_qty : '' %><%= item.paused_qty ? ', dijeda: ' + item.paused_qty : '' %>)
                                 </option>
                             <% }) %>
                         </select>
@@ -659,7 +778,9 @@
                             <% } %>
                         </td>
                         <td>
-                            <% if (c.status === 'kalibrasi') { %>
+                            <% if (c.status === 'discarded') { %>
+                                <span class="badge bg-secondary">Rusak / Buang</span>
+                            <% } else if (c.status === 'kalibrasi') { %>
                                 <span class="badge bg-info text-dark">⏳ Data Awal</span>
                             <% } else if (c.status === 'boros') { %>
                                 <span class="badge bg-danger">🔴 Terlalu Cepat</span>
@@ -672,6 +793,7 @@
                         <td>
                             <small class="fw-semibold d-block"><%= c.reason || '-' %></small>
                             <% if (c.notes) { %><small class="text-muted"><%= c.notes %></small><% } %>
+                            <% pauseHistory(c.pauses); handoffHistory(c.moves); %>
                         </td>
                         <td><small><%= c.recorded_by || '-' %></small></td>
                         <% if (isOwnerUser) { %>
@@ -732,6 +854,73 @@
     </div>
 </div>
 
+<% if (isOwnerUser) { %>
+<div class="modal fade" id="handoffModal" tabindex="-1" aria-labelledby="handoffTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <form action="/inventory/handoff" method="POST" class="modal-content"
+              onsubmit="return this.elements.action.value !== 'discard' || confirm('Tutup siklus barang ini sebagai rusak atau dibuang? Barang tidak bisa dibagikan lagi.')">
+            <div class="modal-header">
+                <h5 id="handoffTitle" class="modal-title">Penarikan Barang Karyawan</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" name="assignment_id">
+                <input type="hidden" name="version">
+                <strong id="handoffItem"></strong>
+                <div class="text-muted small mb-3" id="handoffOrigin"></div>
+                <label class="form-label fw-bold" for="handoffAction">Tindakan</label>
+                <select name="action" id="handoffAction" class="form-select" required onchange="showHandoffOptions(this.form)">
+                    <option value="store">Simpan sebagai bekas layak pakai</option>
+                    <option value="transfer">Alihkan ke karyawan</option>
+                    <option value="discard">Rusak / Buang</option>
+                </select>
+                <div id="recipientWrap" class="mt-3" hidden>
+                    <label for="handoffWorker" class="form-label fw-bold">Penerima</label>
+                    <select class="form-select" name="worker_id" id="handoffWorker">
+                        <option value="">Pilih karyawan aktif</option>
+                        <% workers.forEach(w => { %><option value="<%= w.id %>"><%= w.name %></option><% }) %>
+                    </select>
+                </div>
+                <div class="small mt-3" id="handoffHint"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Batal</button>
+                <button type="submit" class="btn btn-primary">Simpan</button>
+            </div>
+        </form>
+    </div>
+</div>
+<% } %>
+<div class="modal fade" id="usagePauseModal" tabindex="-1" aria-labelledby="usagePauseTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <form action="/inventory/usage-pause" method="POST" class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="usagePauseTitle"></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" name="assignment_id">
+                <input type="hidden" name="started_at">
+                <input type="hidden" name="version">
+                <input type="hidden" name="action">
+                <strong id="usagePauseItem"></strong>
+                <p class="small mt-2">Motor yang dicuci selama jeda tidak dihitung untuk barang ini. Stok gudang tetap sama.</p>
+                <label class="form-label fw-bold" for="usagePauseTime"></label>
+                <input type="datetime-local" class="form-control" name="effective_at" id="usagePauseTime" step="1">
+                <div class="form-text" id="usagePauseHint">Kosongkan untuk menggunakan waktu sekarang.</div>
+                <div class="mt-3" id="usagePauseNoteWrap">
+                    <label class="form-label" for="usagePauseNote">Alasan jeda (opsional)</label>
+                    <input type="text" name="note" id="usagePauseNote" class="form-control" maxlength="160" placeholder="Misalnya, beralih ke sabun jerigen">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Batal</button>
+                <button type="submit" class="btn btn-primary"></button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <!-- MODAL 1: MULAI PAKAI / BAGIKAN KE PENCUCI -->
 <div class="modal fade" id="modalStartUse" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog">
@@ -746,8 +935,10 @@
                     <select id="startUseItemSelect" class="form-select" onchange="onStartUseItemChange()">
                         <option value="">-- Pilih Barang --</option>
                         <% inventory.forEach(item => { %>
-                            <option value="<%= item.id %>" data-name="<%= item.name %>" data-unit="<%= item.unit %>" data-stock="<%= item.stock %>">
+                            <option value="<%= item.id %>" data-name="<%= item.name %>" data-category="<%= item.category %>" data-unit="<%= item.unit %>" data-stock="<%= item.stock %>"
+                                <%= item.category !== 'Peralatan' && item.assignments.length ? 'disabled' : '' %>>
                                 <%= item.name %> (gudang: <%= item.stock %> <%= item.unit %>)
+                                <%= item.category !== 'Peralatan' && item.assignments.length ? (item.paused_qty ? ' · Dijeda, pilih Lanjutkan' : ' · Gunakan Habis / Ganti') : '' %>
                             </option>
                         <% }) %>
                     </select>
@@ -814,6 +1005,8 @@
             </div>
             <div class="modal-body">
                 <input type="hidden" name="assignment_id" id="finishAssignmentId">
+                <input type="hidden" name="started_at" id="finishStartedAt">
+                <input type="hidden" name="pause_version" id="finishPauseVersion">
                 <input type="hidden" name="id" id="finishId">
                 <div class="card bg-light border-0 mb-3">
                     <div class="card-body py-2 px-3">
@@ -947,7 +1140,7 @@
     <div class="modal-dialog">
         <div class="modal-content">
             <div class="modal-header bg-dark text-white">
-                <h5 class="modal-title">✏️ Edit Pegangan Alat Pencuci</h5>
+                <h5 class="modal-title">✏️ Edit Pemakaian</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
             </div>
             <form action="/inventory/assign-edit" method="POST">
@@ -1002,9 +1195,21 @@
 <% } %>
 
 <script>
+function syncHolder(id, category, holder) {
+    const select = document.getElementById(id);
+    const shared = category === 'Bahan Habis Pakai';
+    select.disabled = shared;
+    if (shared) select.value = 'Outlet (Umum)';
+    else if (holder) select.value = holder;
+}
+const addCategory = document.getElementById('inputAddCategory');
+addCategory.addEventListener('change', () => syncHolder('addHolder', addCategory.value));
+syncHolder('addHolder', addCategory.value);
+
 function fillPresetItem(btn) {
     document.getElementById('inputAddName').value = btn.dataset.name || '';
     document.getElementById('inputAddCategory').value = btn.dataset.category || 'Peralatan';
+    syncHolder('addHolder', addCategory.value);
     document.getElementById('inputAddUnit').value = btn.dataset.unit || 'pcs';
     document.getElementById('inputAddMin').value = btn.dataset.min || '0';
     document.getElementById('inputAddName').focus();
@@ -1051,6 +1256,7 @@ function openQuickAssignModal() {
     document.getElementById('modeFromStock').disabled = false;
     document.getElementById('modeAlreadyOpen').checked = true;
     const holderSel = document.getElementById('startUseHolder');
+    holderSel.disabled = false;
     if (holderSel.options.length > 1) holderSel.selectedIndex = 1;
     new bootstrap.Modal(document.getElementById('modalStartUse')).show();
 }
@@ -1065,6 +1271,7 @@ function onStartUseItemChange() {
         return;
     }
     const stock = parseFloat(opt.dataset.stock || '0');
+    syncHolder('startUseHolder', opt.dataset.category);
     document.getElementById('startUseId').value = opt.value;
     document.getElementById('startUseName').textContent = opt.dataset.name;
     document.getElementById('startUseStockLabel').textContent = `${stock} ${opt.dataset.unit}`;
@@ -1088,9 +1295,7 @@ function openStartUseModal(btn) {
     document.getElementById('startUseStockLabel').textContent = `${stock} ${d.unit}`;
     document.getElementById('startUseQty').value = '1';
     document.getElementById('startUseDate').value = '';
-    if (d.defaultHolder) {
-        document.getElementById('startUseHolder').value = d.defaultHolder;
-    }
+    syncHolder('startUseHolder', d.category, d.defaultHolder);
     if (stock <= 0) {
         document.getElementById('modeFromStock').disabled = true;
         document.getElementById('modeAlreadyOpen').checked = true;
@@ -1099,6 +1304,60 @@ function openStartUseModal(btn) {
         document.getElementById('modeFromStock').checked = true;
     }
     new bootstrap.Modal(document.getElementById('modalStartUse')).show();
+}
+
+function openHandoff(btn) {
+    const modal = document.getElementById('handoffModal');
+    const form = modal.querySelector('form');
+    const fields = form.elements;
+    const d = btn.dataset;
+    const stored = d.stored === '1';
+    fields.assignment_id.value = d.id;
+    fields.version.value = d.version;
+    modal.querySelector('#handoffItem').textContent = d.name;
+    modal.querySelector('#handoffOrigin').textContent = 'Dari ' + d.holder + ' · ' + d.motors + ' motor';
+    fields.action.options[0].hidden = fields.action.options[0].disabled = stored;
+    fields.action.value = stored ? 'transfer' : 'store';
+    fields.worker_id.value = '';
+    for (const opt of fields.worker_id.options) opt.disabled = !stored && opt.text === d.holder;
+    showHandoffOptions(form);
+    bootstrap.Modal.getOrCreateInstance(modal).show();
+}
+
+function showHandoffOptions(form) {
+    const action = form.elements.action.value;
+    form.querySelector('#recipientWrap').hidden = action !== 'transfer';
+    form.elements.worker_id.required = action === 'transfer';
+    form.querySelector('#handoffHint').textContent = {
+        store: 'Hitungan motor berhenti. Barang dapat dibagikan lagi tanpa menambah stok baru.',
+        transfer: 'Hitungan motor berlanjut mulai sekarang. Alat sejenis yang sudah dipegang penerima tetap dihitung terpisah.',
+        discard: 'Siklus ditutup dan riwayat disimpan. Stok baru tetap sama.'
+    }[action];
+    const save = form.querySelector('button[type="submit"]');
+    save.className = action === 'discard' ? 'btn btn-danger' : 'btn btn-primary';
+    save.textContent = {store:'Simpan barang',transfer:'Alihkan',discard:'Tutup siklus'}[action];
+}
+
+function openPauseModal(btn) {
+    const d = btn.parentElement.dataset;
+    const action = btn.dataset.action;
+    const modal = document.getElementById('usagePauseModal');
+    const fields = modal.querySelector('form').elements;
+    fields.assignment_id.value = d.assignmentId;
+    fields.started_at.value = d.startedAt;
+    fields.version.value = d.version;
+    fields.action.value = action;
+    const label = {pause:'Jeda pemakaian', resume:'Lanjutkan pemakaian', correct:'Ubah waktu jeda'}[action];
+    modal.querySelector('#usagePauseTitle').textContent = label;
+    modal.querySelector('#usagePauseItem').textContent = d.name + ' · ' + d.holder;
+    modal.querySelector('label[for="usagePauseTime"]').textContent = action === 'resume' ? 'Waktu lanjut (WITA)' : 'Mulai jeda (WITA)';
+    fields.effective_at.value = btn.dataset.effectiveAt || '';
+    fields.effective_at.required = action === 'correct';
+    modal.querySelector('#usagePauseHint').hidden = action === 'correct';
+    modal.querySelector('#usagePauseNoteWrap').hidden = action === 'resume';
+    fields.note.value = btn.dataset.note || '';
+    modal.querySelector('button[type="submit"]').textContent = action === 'correct' ? 'Simpan perubahan' : label;
+    bootstrap.Modal.getOrCreateInstance(modal).show();
 }
 
 let finishCurrentIsEarly = false;
@@ -1111,6 +1370,8 @@ function openFinishCycleModal(btn) {
     finishCurrentIsEarly = d.isEarly === '1';
 
     document.getElementById('finishAssignmentId').value = d.assignmentId || '';
+    document.getElementById('finishStartedAt').value = d.startedAt || '';
+    document.getElementById('finishPauseVersion').value = d.pauseVersion;
     document.getElementById('finishId').value = d.id;
     document.getElementById('finishName').textContent = `${d.name} (${activeQty} ${d.unit})`;
     document.getElementById('finishHolderBadge').textContent = d.holder || 'Outlet (Umum)';
@@ -1221,7 +1482,7 @@ function openEditAssignModal(btn) {
     const d = btn.dataset;
     document.getElementById('editAssignId').value = d.assignmentId;
     document.getElementById('editAssignItem').textContent = d.itemName;
-    document.getElementById('editAssignHolder').value = d.holder;
+    syncHolder('editAssignHolder', d.category, d.holder);
     document.getElementById('editAssignQty').value = d.qty || '1';
     document.getElementById('editAssignUnit').textContent = d.unit || 'pcs';
     document.getElementById('editAssignDate').value = '';

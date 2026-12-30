@@ -7,6 +7,9 @@ const path = require('node:path');
 const { customerStats } = require('../customers');
 const createOrders = require('../washOrders');
 const { cashHistory } = require('../cashHistory');
+const { OUTLET, usageHolder, countMotors, reconcileShampoo, pauseVersion,
+    changeUsagePause, archiveUsagePauses, handoffEquipment, readAssignments, countAssignment,
+    requireCurrentAssignment, checkHolder, applyInventoryRelease } = require('../inventoryUsage');
 
 test('Pelanggan baru menggunakan riwayat penuh, satu kali per plat dan hari', () => {
     const stats = customerStats([
@@ -58,6 +61,206 @@ function fixture(t) {
     };
     return { orders, db, res, cloud };
 }
+
+test('Bahan habis pakai selalu untuk outlet, peralatan tetap bisa dibagikan', () => {
+    for (const requested of ['Admin','ALL_PENCUCI',undefined]) {
+        assert.equal(usageHolder('Bahan Habis Pakai',requested), OUTLET);
+    }
+    assert.equal(usageHolder('Peralatan','Budi'),'Budi');
+    assert.equal(usageHolder('Peralatan','ALL_PENCUCI'),'ALL_PENCUCI');
+    assert.equal(usageHolder('Peralatan',''),OUTLET);
+});
+
+test('Penarikan alat setelah resign, simpan, alihkan dan tutup tanpa mengubah stok baru', async t => {
+    const { db } = fixture(t);
+    const owner = {role:'owner', username:'pemilik'};
+    const cutoff = '2026-12-23 16:00:00';
+    const now = '2026-12-30 05:00:00';
+    const later = '2026-12-30 07:00:00';
+    const start = '2026-12-01 00:00:00';
+    await db.runTransaction(async tx => {
+        await tx.run(`INSERT INTO workers (id,name,resigned_on) VALUES (71,'Lama','2026-12-23'),(72,'Baru',NULL)`);
+        await tx.run("INSERT INTO inventory (id,name,category,stock,active_qty) VALUES (11,'Kain','Peralatan',6,3)");
+        await tx.run(`INSERT INTO inventory_active_assignments (id,inventory_id,holder_name,quantity,started_at)
+            VALUES (101,11,'Lama',2,?),(102,11,'Baru',1,?)`,[start,start]);
+        await tx.run(`INSERT INTO sale_commissions (sale_id,worker_name,motor_index,date)
+            VALUES (1,'Lama',1,'2026-12-23 15:59:59'),(2,'Lama',1,?),(3,'Baru',1,?)`,[cutoff,cutoff]);
+    });
+    const get = (at=now,id=101) => db.readCommitted(async tx => (await readAssignments(tx,at,id))[0]);
+    const count = a => db.readCommitted(tx => countAssignment(tx,a));
+    const move = (a,action,worker_id,at=now,user=owner) => db.runTransaction(tx =>
+        handoffEquipment(tx,{assignment_id:a.id,version:a.handoffVersion,action,worker_id},user,at));
+    const before = await get('2026-12-23 15:59:59');
+    assert.equal(before.pending,false);
+    const pending = await get(cutoff);
+    assert.equal(pending.pending,true);
+    assert.equal(pending.stoppedAt,cutoff);
+    assert.equal(await count(pending),1);
+    await assert.rejects(db.readCommitted(tx => checkHolder(tx,'Lama','2026-12-24')),{statusCode:400});
+    await assert.rejects(db.readCommitted(tx => requireCurrentAssignment(tx,101,now,true)),{statusCode:409});
+    await assert.rejects(move(before,'store'),{statusCode:409});
+    await assert.rejects(move(pending,'store',null,now,{role:'admin'}),{statusCode:403});
+    await move(pending,'store');
+    const stored = await get();
+    assert.equal(stored.stored,true);
+    assert.equal(stored.pending,false);
+    assert.equal(await count(stored),1);
+    await assert.rejects(move(pending,'store'),{statusCode:409});
+    await assert.rejects(move(stored,'transfer',71),{statusCode:400});
+    await move(stored,'transfer',72);
+    const assigned = await get();
+    assert.equal(assigned.holder_name,'Baru');
+    assert.equal(assigned.paused,false);
+    assert.equal(await count(assigned),1);
+    await db.runTransaction(async tx => {
+        await tx.run(`INSERT INTO sale_commissions (sale_id,worker_name,motor_index,date)
+            VALUES (4,'Baru',1,?),(5,'Lama',1,?),(6,'Baru',1,'2026-12-30 06:00:00')`,[now,now]);
+    });
+    assert.equal(await count(assigned),3);
+    assert.equal(await count(await get(later,102)),3);
+    const pause = effective_at => db.runTransaction(tx => changeUsagePause(tx,{
+        action:'pause',assignment_id:101,started_at:start,version:assigned.pauseVersion,effective_at
+    },owner,later));
+    await assert.rejects(pause('2026-12-30T12:59'),{statusCode:400});
+    await pause('2026-12-30T14:00');
+    const paused = await get(later);
+    assert.equal(await count(paused),2);
+    await move(paused,'discard',null,later);
+    assert.equal(await get(),undefined);
+    await db.readCommitted(async tx => {
+        assert.deepEqual(await tx.get('SELECT stock,active_qty FROM inventory WHERE id=11'),{stock:6,active_qty:1});
+        const cycle = await tx.get('SELECT * FROM inventory_usage_cycles WHERE inventory_id=11');
+        assert.equal(cycle.status,'discarded');
+        assert.equal(cycle.motors_used,2);
+        assert.deepEqual(await tx.all('SELECT action FROM inventory_handoffs WHERE cycle_id=? ORDER BY id',[cycle.id]),
+            [{action:'store'},{action:'transfer'},{action:'discard'}]);
+        assert.ok(await tx.get('SELECT id FROM inventory_usage_pauses WHERE cycle_id=?',[cycle.id]));
+    });
+});
+
+test('Jeda berulang mengecualikan motor selama jeda saja, tanpa mutasi stok', async t => {
+    const { db } = fixture(t);
+    const started_at = '2026-12-05 16:00:00';
+    const now = '2026-12-30 05:00:00';
+    const user = {username:'owner',role:'owner'};
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO inventory (id,name,category,stock,active_qty) VALUES (18,'Sabun colek','Bahan Habis Pakai',9,1)");
+        await tx.run(`INSERT INTO inventory_active_assignments (id,inventory_id,holder_name,quantity,started_at)
+            VALUES (13,18,?,1,?)`, [OUTLET,started_at]);
+        const dates = ['2026-12-14 15:59:59','2026-12-14 16:00:00','2026-12-15 15:59:59',
+            '2026-12-15 16:00:00','2026-12-18 16:00:00','2026-12-30 05:00:00'];
+        for (const date of dates) {
+            await tx.run('INSERT INTO sale_commissions (sale_id,worker_name,motor_index,date) VALUES (1,?,1,?)',['A',date]);
+        }
+    });
+    const latest = () => db.readCommitted(async tx => pauseVersion(await tx.get(
+        'SELECT * FROM inventory_usage_pauses WHERE assignment_id=13 AND cycle_id IS NULL ORDER BY id DESC LIMIT 1')));
+    const count = () => db.readCommitted(tx => countMotors(tx,started_at,null,OUTLET,13));
+    const change = async (action,effective_at,actor=user,version) => {
+        const body = {action,effective_at,assignment_id:13,started_at,version:version ?? await latest()};
+        return db.runTransaction(tx => changeUsagePause(tx,body,actor,now));
+    };
+    await assert.rejects(change('pause','2026-12-05T20:00'),{statusCode:400});
+    await assert.rejects(change('pause','2026-12-31T00:00'),{statusCode:400});
+    await change('pause','2026-12-15T00:00');
+    assert.equal(await count(),1);
+    await assert.rejects(change('pause','2026-12-15T00:00',user,'0'),{statusCode:409});
+    await assert.rejects(change('correct','2026-12-16T00:00',{role:'admin'}),{statusCode:403});
+    await assert.rejects(change('resume','2026-12-14T23:59'),{statusCode:400});
+    const first = await latest();
+    await assert.rejects(db.runTransaction(tx => archiveUsagePauses(tx,13,9,now,first)),{statusCode:409});
+    await change('correct','2026-12-16T00:00');
+    assert.equal(await count(),3);
+    await assert.rejects(change('resume','',user,first),{statusCode:409});
+    await change('correct','2026-12-15T00:00');
+    await change('resume','2026-12-16T00:00');
+    assert.equal(await count(),4);
+    await assert.rejects(change('pause','2026-12-15T01:00'),{statusCode:400});
+    await change('pause','2026-12-19T00:00');
+    assert.equal(await count(),2);
+    await change('resume','');
+    assert.equal(await count(),3);
+    const last = await latest();
+    await db.runTransaction(async tx => {
+        assert.equal(await countMotors(tx,started_at,null,OUTLET,14),6);
+        assert.deepEqual(await tx.get('SELECT stock,active_qty FROM inventory WHERE id=18'),{stock:9,active_qty:1});
+        assert.equal((await tx.get('SELECT COUNT(*) n FROM stock_history WHERE inventory_id=18')).n,0);
+        const cycle = await tx.run(`INSERT INTO inventory_usage_cycles (inventory_id,quantity,started_at,ended_at,motors_used)
+            VALUES(18,1,?,?,2)`,[started_at,now]);
+        await archiveUsagePauses(tx,13,cycle.lastID,now,last);
+        assert.equal(await countMotors(tx,now,null,OUTLET,13),1);
+        await tx.run('DELETE FROM inventory_active_assignments WHERE id=13');
+        assert.equal((await tx.get('SELECT COUNT(*) n FROM inventory_usage_pauses WHERE cycle_id=?',[cycle.lastID])).n,2);
+        await tx.run('DELETE FROM inventory_usage_cycles WHERE id=?',[cycle.lastID]);
+        assert.equal((await tx.get('SELECT COUNT(*) n FROM inventory_usage_pauses')).n,0);
+    });
+});
+
+test('Migrasi stok hanya memproses pegangan yang cocok dan tidak mengulang setelah restart', async t => {
+    const { db } = fixture(t);
+    const now = '2026-12-30 09:00:00';
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO workers (id,name,resigned_on) VALUES (11,'Lama','2026-12-23')");
+        await tx.run(`INSERT INTO inventory (id,name,category,stock) VALUES
+            (18,'Sabun colek','Bahan Habis Pakai',9),(12,'Kain','Peralatan',6),(14,'Sikat','Peralatan',0)`);
+        await tx.run(`INSERT INTO inventory_active_assignments (id,inventory_id,quantity,holder_name,started_at,created_at)
+            VALUES (13,18,1,?,'2026-12-05 16:00:00','2026-12-06 05:04:12'),
+            (2,12,2,'Lama','2026-11-27 16:00:00','2026-11-28 11:16:06'),
+            (4,14,1,'Lama','2026-12-01 16:00:00','2026-11-28 11:16:06')`,[OUTLET]);
+    });
+    const migrate = () => db.runTransaction(tx => applyInventoryRelease(tx,now));
+    assert.deepEqual(await migrate(),{shampoo:false,soap:true,stored:2});
+    await db.runTransaction(async tx => {
+        const rows = await readAssignments(tx,now);
+        assert.equal(rows.find(a => a.id === 2).stored,true);
+        assert.equal(rows.find(a => a.id === 4).pending,true);
+        const soap = rows.find(a => a.id === 13);
+        assert.equal(soap.stoppedAt,'2026-12-14 16:00:00');
+        await changeUsagePause(tx,{assignment_id:13,action:'resume',version:soap.pauseVersion,
+            started_at:soap.started_at},{role:'admin',username:'kasir'},now);
+    });
+    assert.equal(await migrate(),false);
+    await db.readCommitted(async tx => {
+        assert.equal((await readAssignments(tx,now,13))[0].paused,false);
+        assert.equal((await tx.get('SELECT COUNT(*) n FROM inventory_handoffs')).n,1);
+        assert.equal((await tx.get('SELECT SUM(stock) n FROM inventory')).n,15);
+    });
+});
+
+test('Koreksi sampo hanya sekali, tanpa pengurangan kedua dan tanpa hitung motor dua kali', async t => {
+    const { db } = fixture(t);
+    const start = '2026-12-15 04:11:44';
+    const replacement = '2026-12-26 07:20:00';
+    const recorded = '2026-12-27 09:21:57';
+    await db.runTransaction(async tx => {
+        await tx.run(`INSERT INTO inventory (id,name,category,stock,active_qty)
+            VALUES (8,'shampo 5 liter','Bahan Habis Pakai',2,2)`);
+        await tx.run(`INSERT INTO inventory_active_assignments
+            (id,inventory_id,holder_name,quantity,started_at,created_at,assigned_by)
+            VALUES (11,8,?,1,?,?,'owner'),(14,8,'Admin',1,?,?,'owner')`,[OUTLET,start,start,replacement,recorded]);
+        await tx.run(`INSERT INTO sale_commissions (sale_id,worker_name,motor_index,date)
+            VALUES (1,'A',1,?),(2,'B',1,?),(2,'B',0,?),(3,'A',1,?)`,[start,replacement,replacement,replacement]);
+        await tx.run(`INSERT INTO inventory_usage_cycles (inventory_id,quantity,started_at,ended_at,motors_used)
+            VALUES(8,1,'2026-12-01',?,110)`,[start]);
+        assert.equal(await reconcileShampoo(tx),false);
+        await tx.run(`INSERT INTO stock_history
+            (id,inventory_id,type,quantity,stock_before,stock_after,admin_name,date,holder_name,reason)
+            VALUES (28,8,'out',1,3,2,'owner',?,'Admin','Mulai Dipakai (Admin)')`,[recorded]);
+    });
+    assert.equal(await db.runTransaction(reconcileShampoo),true);
+    assert.equal(await db.runTransaction(reconcileShampoo),false);
+    await db.readCommitted(async tx => {
+        assert.deepEqual(await tx.get('SELECT stock,active_qty FROM inventory WHERE id=8'),{stock:2,active_qty:1});
+        assert.deepEqual(await tx.all('SELECT holder_name,started_at FROM inventory_active_assignments WHERE inventory_id=8'),
+            [{holder_name:OUTLET,started_at:replacement}]);
+        assert.deepEqual(await tx.all('SELECT holder_name,stock_before,stock_after,motors_at_event FROM stock_history WHERE inventory_id=8'),
+            [{holder_name:OUTLET,stock_before:3,stock_after:2,motors_at_event:1}]);
+        assert.deepEqual(await tx.all('SELECT motors_used,target_expected,ended_at FROM inventory_usage_cycles WHERE started_at=?',[start]),
+            [{motors_used:1,target_expected:110,ended_at:replacement}]);
+        assert.equal(await countMotors(tx,replacement),2);
+        assert.equal(await countMotors(tx,replacement,null,'B'),1);
+    });
+});
 
 test('Riwayat kas membawa saldo awal melewati tengah malam WITA dan pergantian halaman', async t => {
     const { db } = fixture(t);

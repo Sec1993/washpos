@@ -330,6 +330,47 @@ db.serialize(() => {
     )`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_usage_cycles_inv ON inventory_usage_cycles(inventory_id, ended_at)`);
 
+    // Jeda mengikuti satu pegangan. Setelah penggantian, simpan di siklus lama
+    // karena ID pegangan bisa digunakan kembali untuk unit pengganti.
+    db.run(`CREATE TABLE IF NOT EXISTS inventory_usage_pauses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        assignment_id INTEGER NOT NULL,
+        cycle_id INTEGER,
+        paused_at TEXT NOT NULL,
+        resumed_at TEXT CHECK(resumed_at IS NULL OR resumed_at >= paused_at),
+        paused_by TEXT NOT NULL,
+        resumed_by TEXT,
+        note TEXT NOT NULL DEFAULT '',
+        corrected_by TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_open ON inventory_usage_pauses(assignment_id)
+        WHERE resumed_at IS NULL AND cycle_id IS NULL`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_pause_period ON inventory_usage_pauses(assignment_id, cycle_id, paused_at)`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS delete_assignment_pauses AFTER DELETE ON inventory_active_assignments
+        BEGIN DELETE FROM inventory_usage_pauses WHERE assignment_id = OLD.id AND cycle_id IS NULL; END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS delete_cycle_pauses AFTER DELETE ON inventory_usage_cycles
+        BEGIN DELETE FROM inventory_usage_pauses WHERE cycle_id = OLD.id; END`);
+
+    // Stok bekas tetap memakai ID pegangan yang sama sampai siklus berakhir.
+    db.run(`CREATE TABLE IF NOT EXISTS inventory_handoffs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        assignment_id INTEGER NOT NULL,
+        cycle_id INTEGER,
+        action TEXT NOT NULL CHECK(action IN ('store','transfer','discard')),
+        from_holder TEXT NOT NULL,
+        to_holder TEXT,
+        stopped_at TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        motors_used INTEGER NOT NULL,
+        recorded_by TEXT NOT NULL
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_handoff_assignment ON inventory_handoffs(assignment_id,cycle_id,id)`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS delete_assignment_handoffs AFTER DELETE ON inventory_active_assignments
+        BEGIN DELETE FROM inventory_handoffs WHERE assignment_id = OLD.id AND cycle_id IS NULL; END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS delete_cycle_handoffs AFTER DELETE ON inventory_usage_cycles
+        BEGIN DELETE FROM inventory_handoffs WHERE cycle_id = OLD.id; END`);
+
     // 7. Journals (Accounting) table — immutable (hardening 7.4)
     db.run(`CREATE TABLE IF NOT EXISTS journals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

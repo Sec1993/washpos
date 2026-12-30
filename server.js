@@ -12,6 +12,9 @@ const cloudSync = require('./cloudSync');
 const orders = require('./washOrders')(db, cloudSync);
 const { plateKey, plateKeys, customerStats } = require('./customers');
 const { cashHistory, QRIS_JOURNALS } = require('./cashHistory');
+const { OUTLET, usageHolder, cycleStatusFor, countMotors, applyInventoryRelease,
+    changeUsagePause, archiveUsagePauses, readAssignments, countAssignment,
+    requireCurrentAssignment, checkHolder, existingAssignment, handoffEquipment } = require('./inventoryUsage');
 const { normalizeOffDay, getDateWeekdayName, evaluateLateFineForAttendance, checkEndDate, payrollReport, paySalary } = require('./payroll');
 const readRows = require('node:util').promisify(db.all.bind(db));
 const telegram = require('./telegram');
@@ -1825,24 +1828,7 @@ function parseWitaInputToUtcSql(inputStr) {
 }
 
 function countMotorsBetween(startUtc, endUtc = null, holderName = null) {
-    return new Promise((resolve) => {
-        if (!startUtc) return resolve(0);
-        const isWorkerSpecific = holderName && String(holderName).trim() && String(holderName).trim() !== 'Outlet (Umum)';
-        const conditions = ['date >= ?'];
-        const params = [startUtc];
-        if (endUtc) {
-            conditions.push('date <= ?');
-            params.push(endUtc);
-        }
-        if (isWorkerSpecific) {
-            conditions.push('LOWER(TRIM(worker_name)) = LOWER(TRIM(?))');
-            params.push(String(holderName).trim());
-        }
-        const sql = `SELECT COUNT(CASE WHEN motor_index > 0 THEN 1 END) as motors FROM sale_commissions WHERE ${conditions.join(' AND ')}`;
-        db.get(sql, params, (err, row) => {
-            resolve(row && row.motors ? Number(row.motors) : 0);
-        });
-    });
+    return db.readCommitted(tx => countMotors(tx, startUtc, endUtc, holderName));
 }
 
 function evaluateAssignmentProgress(assign, itemMeta, currentMotors) {
@@ -1878,7 +1864,7 @@ function evaluateAssignmentProgress(assign, itemMeta, currentMotors) {
         earlyMinMotors,
         currentMotors,
         motorsPerUnitNow,
-        usageStatus,
+        usageStatus: assign.paused ? 'paused' : usageStatus,
         usagePercent,
         remainingMotors,
         isEarlyNow
@@ -1886,18 +1872,33 @@ function evaluateAssignmentProgress(assign, itemMeta, currentMotors) {
 }
 
 async function computeInventoryUsageData() {
-    const [items, rawAssignments, cycles, workers] = await Promise.all([
-        new Promise((resolve) => db.all("SELECT * FROM inventory ORDER BY category ASC, name ASC", (e, rows) => resolve(rows || []))),
-        new Promise((resolve) => db.all("SELECT * FROM inventory_active_assignments ORDER BY inventory_id ASC, CASE WHEN holder_name = 'Outlet (Umum)' THEN 0 ELSE 1 END, holder_name ASC", (e, rows) => resolve(rows || []))),
-        new Promise((resolve) => db.all("SELECT * FROM inventory_usage_cycles ORDER BY ended_at DESC, id DESC", (e, rows) => resolve(rows || []))),
-        new Promise((resolve) => db.all("SELECT id, name, role, join_date FROM workers WHERE resigned_on IS NULL OR resigned_on >= ? ORDER BY CASE WHEN role = 'Pencuci' THEN 1 ELSE 2 END, id ASC", [getWitaDateStr()], (e, rows) => resolve(rows || [])))
-    ]);
+    const {items, rawAssignments, cycles, workers} = await db.readCommitted(async tx => {
+        const items = await tx.all("SELECT * FROM inventory ORDER BY category ASC, name ASC");
+        const rawAssignments = await readAssignments(tx,getCurrentUtcSqlTimestamp());
+        const cycles = await tx.all("SELECT * FROM inventory_usage_cycles ORDER BY ended_at DESC, id DESC");
+        const workers = await tx.all(`SELECT id, name, role, join_date FROM workers
+            WHERE (resigned_on IS NULL OR resigned_on >= ?1) AND (join_date IS NULL OR join_date <= ?1)
+            ORDER BY CASE WHEN role = 'Pencuci' THEN 1 ELSE 2 END, id ASC`, [getWitaDateStr()]);
+        const pauses = await tx.all("SELECT * FROM inventory_usage_pauses WHERE cycle_id IS NOT NULL ORDER BY id DESC");
+        const moves = await tx.all("SELECT * FROM inventory_handoffs WHERE cycle_id IS NOT NULL ORDER BY id DESC");
+        for (const cycle of cycles) {
+            cycle.pauses = pauses.filter(p => p.cycle_id === cycle.id);
+            cycle.moves = moves.filter(m => m.cycle_id === cycle.id);
+        }
+        for (const a of rawAssignments) {
+            a.currentMotors = await countAssignment(tx,a);
+        }
+        return {items, rawAssignments, cycles, workers};
+    });
 
     const cyclesByInv = new Map();
     const holderCycleStats = new Map(); // key: `${invId}::${holderLower}`
     cycles.forEach((c) => {
+        if (c.status === 'discarded') return;
         if (!cyclesByInv.has(c.inventory_id)) cyclesByInv.set(c.inventory_id, []);
         cyclesByInv.get(c.inventory_id).push(c);
+        // Pemakaian gabungan tidak dinilai sebagai kinerja pemegang terakhir.
+        if (c.moves.length) return;
 
         const hName = (c.holder_name || 'Outlet (Umum)').trim();
         const key = `${c.inventory_id}::${hName.toLowerCase()}`;
@@ -1942,13 +1943,13 @@ async function computeInventoryUsageData() {
         });
     });
 
-    const enrichedAssignments = await Promise.all(rawAssignments.map(async (a) => {
+    const enrichedAssignments = rawAssignments.map(a => {
         const meta = itemMetaMap.get(a.inventory_id);
         if (!meta) return null;
-        const currentMotors = await countMotorsBetween(a.started_at, null, a.holder_name);
-        return evaluateAssignmentProgress(a, meta, currentMotors);
-    }));
-    const assignments = enrichedAssignments.filter(Boolean);
+        return evaluateAssignmentProgress(a, meta, a.currentMotors);
+    });
+    const returns = enrichedAssignments.filter(a => a && (a.stored || a.pending));
+    const assignments = enrichedAssignments.filter(a => a && !a.stored && !a.pending);
 
     const assignByInv = new Map();
     assignments.forEach((a) => {
@@ -1959,11 +1960,15 @@ async function computeInventoryUsageData() {
     const enrichedItems = items.map((item) => {
         const meta = itemMetaMap.get(item.id);
         const itemAssigns = assignByInv.get(item.id) || [];
-        const totalActiveQty = itemAssigns.reduce((s, a) => s + Number(a.quantity || 0), 0);
+        const totalActiveQty = itemAssigns.reduce((s, a) => s + (a.paused ? 0 : a.quantity), 0);
         const hasNearOrOver = itemAssigns.some(a => a.usageStatus === 'mendekati' || a.usageStatus === 'melewati');
         return {
             ...meta,
             active_qty: totalActiveQty,
+            stored_qty: returns.reduce((s,a) => s + (a.inventory_id === item.id && a.stored ? a.quantity : 0),0),
+            hasReturns: returns.some(a => a.inventory_id === item.id),
+            hasTransfers: itemAssigns.some(a => a.moves.length),
+            paused_qty: itemAssigns.reduce((s,a) => s + (a.paused ? a.quantity : 0), 0),
             assignments: itemAssigns,
             hasNearOrOver
         };
@@ -1974,26 +1979,14 @@ async function computeInventoryUsageData() {
     workers.filter(w => String(w.role || '').toLowerCase() === 'pencuci').forEach(w => {
         washerMap.set(w.name.toLowerCase(), { name: w.name, join_date: w.join_date });
     });
-    assignments.forEach(a => {
-        if (a.holder_name && a.holder_name !== 'Outlet (Umum)') {
-            const k = a.holder_name.toLowerCase();
-            if (!washerMap.has(k)) washerMap.set(k, { name: a.holder_name, join_date: null });
-        }
-    });
-    cycles.forEach(c => {
-        if (c.holder_name && c.holder_name !== 'Outlet (Umum)') {
-            const k = c.holder_name.toLowerCase();
-            if (!washerMap.has(k)) washerMap.set(k, { name: c.holder_name, join_date: null });
-        }
-    });
     const washers = Array.from(washerMap.values());
 
     // Hitung total motor kumulatif & boros per pencuci untuk ringkasan perbandingan
     const washerTotals = {};
     await Promise.all(washers.map(async (w) => {
         const totalMotors = await countMotorsBetween('1970-01-01 00:00:00', null, w.name);
-        const wAssigns = assignments.filter(a => a.holder_name.toLowerCase() === w.name.toLowerCase());
-        const wCycles = cycles.filter(c => (c.holder_name || '').toLowerCase() === w.name.toLowerCase());
+        const wAssigns = assignments.filter(a => !a.paused && a.holder_name.toLowerCase() === w.name.toLowerCase());
+        const wCycles = cycles.filter(c => !c.moves.length && (c.holder_name || '').toLowerCase() === w.name.toLowerCase());
         washerTotals[w.name] = {
             totalMotors,
             activeUnits: wAssigns.reduce((s, a) => s + Number(a.quantity || 0), 0),
@@ -2004,16 +1997,12 @@ async function computeInventoryUsageData() {
     }));
 
     const comparisonRows = enrichedItems
-        .filter(it => {
-            const hasWasherAssign = it.assignments.some(a => a.holder_name !== 'Outlet (Umum)');
-            const hasWasherCycle = cycles.some(c => c.inventory_id === it.id && c.holder_name && c.holder_name !== 'Outlet (Umum)');
-            return hasWasherAssign || hasWasherCycle || it.category === 'Peralatan';
-        })
+        .filter(it => it.category === 'Peralatan')
         .map(it => {
             const byWasher = {};
             washers.forEach(w => {
                 const wKey = w.name.toLowerCase();
-                const active = it.assignments.find(a => a.holder_name.toLowerCase() === wKey) || null;
+                const active = it.assignments.filter(a => a.holder_name.toLowerCase() === wKey);
                 const st = holderCycleStats.get(`${it.id}::${wKey}`);
                 const hist = st ? {
                     count: st.count,
@@ -2030,7 +2019,8 @@ async function computeInventoryUsageData() {
 
     const summary = {
         totalItems: enrichedItems.length,
-        activeAssignments: assignments.length,
+        activeAssignments: assignments.filter(a => !a.paused).length,
+        pausedAssignments: assignments.filter(a => a.paused).length,
         calibratingItems: assignments.filter(a => a.usageStatus === 'kalibrasi').length,
         nearLimitItems: assignments.filter(a => a.usageStatus === 'mendekati' || a.usageStatus === 'melewati').length,
         borosCount30d: borosAlerts.length
@@ -2039,6 +2029,7 @@ async function computeInventoryUsageData() {
     return {
         inventory: enrichedItems,
         assignments,
+        returns,
         cycles,
         borosAlerts,
         workers,
@@ -2060,6 +2051,7 @@ app.get('/inventory', requireAdminOrOwner, async (req, res) => {
             return res.render('inventory', {
                 inventory: usageData.inventory,
                 assignments: usageData.assignments,
+                returns: usageData.returns,
                 history: historyRaw,
                 cycles: usageData.cycles.slice(0, 30),
                 borosAlerts: usageData.borosAlerts.slice(0, 10),
@@ -2072,6 +2064,8 @@ app.get('/inventory', requireAdminOrOwner, async (req, res) => {
         // Untuk Admin: sembunyikan seluruh angka total terpakai / target / siklus motor (hanya Owner)
         const stripAssign = (a) => a ? ({
             ...a,
+            moves: [],
+            handoffVersion: null,
             unitBenchmark: 0,
             benchmarkSource: 'hidden',
             effectiveTarget: 0,
@@ -2115,7 +2109,7 @@ app.get('/inventory', requireAdminOrOwner, async (req, res) => {
                 const safeByW = {};
                 Object.keys(r.byWasher || {}).forEach((wName) => {
                     safeByW[wName] = {
-                        active: stripAssign(r.byWasher[wName].active),
+                        active: r.byWasher[wName].active.map(stripAssign),
                         hist: null
                     };
                 });
@@ -2126,6 +2120,7 @@ app.get('/inventory', requireAdminOrOwner, async (req, res) => {
         res.render('inventory', {
             inventory: usageData.inventory.map(stripItem),
             assignments: usageData.assignments.map(stripAssign),
+            returns: usageData.returns.map(stripAssign),
             history: historyRaw.map(h => ({ ...h, motors_at_event: null })),
             cycles: [],
             borosAlerts: [],
@@ -2134,6 +2129,7 @@ app.get('/inventory', requireAdminOrOwner, async (req, res) => {
             summary: {
                 totalItems: usageData.summary.totalItems,
                 activeAssignments: usageData.summary.activeAssignments,
+                pausedAssignments: usageData.summary.pausedAssignments,
                 calibratingItems: 0,
                 nearLimitItems: 0,
                 borosCount30d: 0
@@ -2165,7 +2161,7 @@ app.post('/inventory/add', requireAdminOrOwner, (req, res) => {
         return res.status(400).send('Validasi gagal: Format tanggal mulai tidak valid. <a href="/inventory">Kembali</a>');
     }
 
-    const chosenHolder = String(holder_name || 'Outlet (Umum)').trim() || 'Outlet (Umum)';
+    const chosenHolder = usageHolder(catVal, holder_name);
     const perHolderQtyParsed = parseFloat(String(assign_qty || '1').replace(',', '.'));
     const perHolderQty = isNaN(perHolderQtyParsed) || perHolderQtyParsed < 1 ? 1 : perHolderQtyParsed;
     const admin = req.session.user.username;
@@ -2204,6 +2200,7 @@ app.post('/inventory/add', requireAdminOrOwner, (req, res) => {
                 if (shouldStartNow) {
                     let runningStock = initVal;
                     for (const hName of targetHolders) {
+                        await checkHolder(tx,hName,getWitaDateStr());
                         await tx.run(
                             `INSERT INTO inventory_active_assignments (inventory_id, holder_name, quantity, started_at, assigned_by)
                              VALUES (?, ?, ?, ?, ?)`,
@@ -2224,6 +2221,7 @@ app.post('/inventory/add', requireAdminOrOwner, (req, res) => {
             try { await cloudSync.uploadDbNow(); } catch (e) {}
             res.redirect('/inventory?success=' + encodeURIComponent(`Perlengkapan "${trimmedName}" berhasil ditambahkan.`));
         } catch (err) {
+            if (err.statusCode) return res.status(err.statusCode).send(escapeHtml(err.message) + ' <a href="/inventory">Kembali</a>');
             return res.status(400).send('Validasi gagal: Nama barang sudah ada (unik). <a href="/inventory">Kembali</a>');
         }
     });
@@ -2255,10 +2253,14 @@ app.post('/inventory/edit', requireAdminOrOwner, (req, res) => {
         }
 
         db.run(
-            `UPDATE inventory SET name = ?, category = ?, unit = ?, min_stock = ?, target_motors = ? WHERE id = ?`,
-            [name.trim(), catVal, unit, minVal, targetVal, id],
-            async (updErr) => {
+            `UPDATE inventory SET name = ?, category = ?, unit = ?, min_stock = ?, target_motors = ? WHERE id = ?
+             AND (? = 'Peralatan' OR NOT EXISTS (
+                SELECT 1 FROM inventory_active_assignments WHERE inventory_id = inventory.id AND holder_name <> ?
+             ))`,
+            [name.trim(), catVal, unit, minVal, targetVal, id, catVal, OUTLET],
+            async function (updErr) {
                 if (updErr) return res.status(400).send('Gagal update barang (pastikan nama unik): ' + updErr.message + ' <a href="/inventory">Kembali</a>');
+                if (!this.changes) return res.status(400).send('Selesaikan pemakaian per karyawan sebelum mengubah kategori menjadi bahan habis pakai. <a href="/inventory">Kembali</a>');
                 try { await cloudSync.uploadDbNow(); } catch (e) {}
                 res.redirect('/inventory?success=' + encodeURIComponent(`Pengaturan "${name.trim()}" diperbarui.`));
             }
@@ -2271,7 +2273,6 @@ app.post('/inventory/start-use', requireAdminOrOwner, async (req, res) => {
     const qty = parseFloat(String(quantity || '1').replace(',', '.'));
     if (!id || isNaN(qty) || qty < 1) return res.status(400).send('Validasi gagal: Jumlah unit dipakai minimal 1. <a href="/inventory">Kembali</a>');
 
-    const holder = String(holder_name || 'Outlet (Umum)').trim() || 'Outlet (Umum)';
     const mode = use_mode === 'already_open' ? 'already_open' : 'from_stock';
     const startUtc = parseWitaInputToUtcSql(start_date);
     if (!startUtc) return res.status(400).send('Validasi gagal: Tanggal mulai tidak valid. <a href="/inventory">Kembali</a>');
@@ -2283,11 +2284,12 @@ app.post('/inventory/start-use', requireAdminOrOwner, async (req, res) => {
         const itemName = await db.runTransaction(async (tx) => {
             const row = await tx.get("SELECT * FROM inventory WHERE id = ?", [id]);
             if (!row) { const err = new Error('Barang tidak ditemukan.'); err.statusCode = 404; throw err; }
-            const existAssign = await tx.get(
-                "SELECT * FROM inventory_active_assignments WHERE inventory_id = ? AND LOWER(TRIM(holder_name)) = LOWER(TRIM(?))",
-                [id, holder]
-            );
+            const holder = usageHolder(row.category, holder_name);
+            await checkHolder(tx,holder,getWitaDateStr());
+            const existAssign = await existingAssignment(tx,row,holder,getCurrentUtcSqlTimestamp());
             if (existAssign) {
+                if (existAssign.paused) throw Object.assign(new Error('Pemakaian sedang dijeda. Pilih Lanjutkan pada daftar stok untuk memakainya kembali.'), {statusCode:409});
+                if (row.category !== 'Peralatan') throw Object.assign(new Error('Bahan sudah dipakai outlet. Gunakan Habis / Ganti untuk mengganti unit.'), {statusCode:400});
                 const err = new Error(`"${row.name}" sudah berstatus aktif dipegang oleh ${existAssign.holder_name} (${existAssign.quantity} ${row.unit}). Klik "Habis / Ganti Baru" pada ${existAssign.holder_name} jika ingin mengganti, atau pilih pencuci lain.`);
                 err.statusCode = 400;
                 throw err;
@@ -2314,13 +2316,43 @@ app.post('/inventory/start-use', requireAdminOrOwner, async (req, res) => {
                     [id, row.name, 'out', qty, before, after, admin, `Mulai Dipakai (${holder})`, 0, holder]
                 );
             }
-            return `${qty} ${row.unit} "${row.name}"`;
+            return `${qty} ${row.unit} "${row.name}" dicatat aktif untuk ${holder}.`;
         });
         try { await cloudSync.uploadDbNow(); } catch (e) {}
-        res.redirect('/inventory?success=' + encodeURIComponent(`${itemName} dicatat aktif untuk ${holder}.`));
+        res.redirect('/inventory?success=' + encodeURIComponent(itemName));
     } catch (err) {
         const code = err && err.statusCode ? err.statusCode : 500;
         return res.status(code).send(`${err.message} <a href="/inventory">Kembali</a>`);
+    }
+});
+
+app.post('/inventory/handoff', requireOwner, async (req,res) => {
+    try {
+        const message = await db.runTransaction(tx =>
+            handoffEquipment(tx,req.body,req.session.user,getCurrentUtcSqlTimestamp()));
+        const saved = await cloudSync.uploadDbNow().catch(() => false);
+        const notice = saved ? 'success=' + encodeURIComponent(message)
+            : 'error=' + encodeURIComponent('Tersimpan di server. Sinkronisasi ke cloud belum terkonfirmasi.');
+        const anchor = req.body.action === 'transfer' ? 'usage-' + Number(req.body.assignment_id) : 'returns';
+        res.redirect('/inventory?' + notice + '#' + anchor);
+    } catch (err) {
+        if (!err.statusCode) console.error('[Inventory handoff]',err);
+        res.status(err.statusCode || 500).send(escapeHtml(err.statusCode ? err.message : 'Penarikan gagal.') + ' <a href="/inventory">Kembali ke stok</a>');
+    }
+});
+
+app.post('/inventory/usage-pause', requireAdminOrOwner, async (req, res) => {
+    try {
+        const name = await db.runTransaction(tx =>
+            changeUsagePause(tx, req.body, req.session.user, getCurrentUtcSqlTimestamp()));
+        const message = {pause:'dijeda', resume:'dilanjutkan', correct:'diperbarui waktu jedanya'}[req.body.action];
+        const saved = await cloudSync.uploadDbNow().catch(() => false);
+        const notice = saved ? 'success=' + encodeURIComponent(`Pemakaian ${name} ${message}. Stok gudang tetap.`)
+            : 'error=' + encodeURIComponent('Perubahan tersimpan di server. Sinkronisasi ke cloud belum terkonfirmasi.');
+        res.redirect('/inventory?' + notice + '#usage-' + Number(req.body.assignment_id));
+    } catch (err) {
+        if (!err.statusCode) console.error('[Inventory pause]',err);
+        res.status(err.statusCode || 500).send(escapeHtml(err.statusCode ? err.message : 'Gagal memperbarui jeda.') + ' <a href="/inventory">Kembali ke stok</a>');
     }
 });
 
@@ -2332,18 +2364,20 @@ app.post('/inventory/assign-edit', requireOwner, async (req, res) => {
 
     try {
         const newHolder = await db.runTransaction(async (tx) => {
-            const row = await tx.get("SELECT * FROM inventory_active_assignments WHERE id = ?", [assignment_id]);
-            if (!row) { const err = new Error('Data pembagian tidak ditemukan.'); err.statusCode = 404; throw err; }
-            const holder = String(holder_name || row.holder_name).trim() || row.holder_name;
+            const row = await requireCurrentAssignment(tx,assignment_id,getCurrentUtcSqlTimestamp());
+            const holder = usageHolder(row.category, holder_name || row.holder_name);
+            await checkHolder(tx,holder,getWitaDateStr());
             const startedUtc = (start_date && String(start_date).trim())
                 ? parseWitaInputToUtcSql(start_date)
                 : row.started_at;
             if (!startedUtc) { const err = new Error('Validasi gagal: Format tanggal tidak valid.'); err.statusCode = 400; throw err; }
+            const firstPause = await tx.get('SELECT MIN(paused_at) first FROM inventory_usage_pauses WHERE assignment_id=? AND cycle_id IS NULL',[assignment_id]);
+            if (firstPause.first && startedUtc > firstPause.first) {
+                throw Object.assign(new Error('Awal pemakaian tidak boleh melewati jeda pertama.'), {statusCode:400});
+            }
             const cleanNotes = notes !== undefined ? (String(notes).trim() || null) : row.notes;
-            const dup = await tx.get(
-                "SELECT id FROM inventory_active_assignments WHERE inventory_id = ? AND LOWER(TRIM(holder_name)) = LOWER(TRIM(?)) AND id != ?",
-                [row.inventory_id, holder, assignment_id]
-            );
+            const dup = holder !== row.holder_name && await existingAssignment(tx,
+                {id:row.inventory_id,category:row.category},holder,getCurrentUtcSqlTimestamp(),row.id);
             if (dup) { const err = new Error(`Validasi gagal: ${holder} sudah memiliki slot aktif untuk item ini.`); err.statusCode = 400; throw err; }
             await tx.run(
                 "UPDATE inventory_active_assignments SET holder_name = ?, quantity = ?, started_at = ?, notes = ? WHERE id = ?",
@@ -2371,6 +2405,7 @@ app.post('/inventory/assign-delete', requireOwner, async (req, res) => {
 
     try {
         const rowInfo = await db.runTransaction(async (tx) => {
+            await requireCurrentAssignment(tx,assignment_id,getCurrentUtcSqlTimestamp());
             const row = await tx.get(
                 "SELECT a.*, i.name as item_name, i.stock as cur_stock FROM inventory_active_assignments a JOIN inventory i ON i.id = a.inventory_id WHERE a.id = ?",
                 [assignment_id]
@@ -2426,16 +2461,15 @@ app.post('/inventory/finish-cycle', requireAdminOrOwner, async (req, res) => {
             return res.status(400).send('Validasi gagal: Jumlah unit pengganti minimal 1. <a href="/inventory">Kembali</a>');
         }
 
-        const motorsUsed = await countMotorsBetween(assign.started_at, endedUtc, assign.holder_name);
+        if (assign.paused) return res.status(409).send('Lanjutkan pemakaian dahulu. <a href="/inventory">Kembali</a>');
+        if ((req.body.pause_version || '0') !== assign.pauseVersion) {
+            return res.status(409).send('Riwayat jeda berubah. <a href="/inventory">Muat ulang stok</a>');
+        }
+        const motorsUsed = await db.readCommitted(tx => countAssignment(tx,assign,endedUtc));
         const motorsPerUnit = Math.round((motorsUsed / assign.quantity) * 10) / 10;
         const expected = assign.effectiveTarget;
 
-        let cycleStatus = 'kalibrasi';
-        if (expected > 0) {
-            if (motorsUsed < Math.ceil(expected * 0.8)) cycleStatus = 'boros';
-            else if (motorsUsed < expected) cycleStatus = 'mendekati';
-            else cycleStatus = 'normal';
-        }
+        const cycleStatus = cycleStatusFor(motorsUsed, expected);
 
         const cleanReason = String(reason || '').trim();
         const cleanNotes = String(notes || '').trim();
@@ -2455,11 +2489,10 @@ app.post('/inventory/finish-cycle', requireAdminOrOwner, async (req, res) => {
         const admin = req.session.user.username;
 
         await db.runTransaction(async (tx) => {
-            const freshAssign = await tx.get("SELECT * FROM inventory_active_assignments WHERE id = ?", [assign.id]);
-            if (!freshAssign) {
-                const err = new Error('Data unit aktif sudah selesai atau dibatalkan sebelumnya.');
-                err.statusCode = 404;
-                throw err;
+            const freshAssign = await requireCurrentAssignment(tx,assign.id,getCurrentUtcSqlTimestamp(),true);
+            if (freshAssign.started_at !== assign.started_at || freshAssign.holder_name !== assign.holder_name ||
+                freshAssign.quantity !== assign.quantity || (req.body.started_at && req.body.started_at !== freshAssign.started_at)) {
+                throw Object.assign(new Error('Pemakaian sudah berubah. Muat ulang stok sebelum mengganti unit.'), {statusCode:409});
             }
             const freshInv = await tx.get("SELECT * FROM inventory WHERE id = ?", [item.id]);
             if (!freshInv) {
@@ -2473,11 +2506,12 @@ app.post('/inventory/finish-cycle', requireAdminOrOwner, async (req, res) => {
                 throw err;
             }
 
-            await tx.run(
+            const cycle = await tx.run(
                 `INSERT INTO inventory_usage_cycles (inventory_id, item_name, holder_name, quantity, started_at, ended_at, motors_used, motors_per_unit, target_expected, status, reason, notes, recorded_by)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [freshInv.id, freshInv.name, assign.holder_name, assign.quantity, assign.started_at, endedUtc, motorsUsed, motorsPerUnit, expected, cycleStatus, finalReason, cleanNotes || null, admin]
             );
+            await archiveUsagePauses(tx, assign.id, cycle.lastID, endedUtc, assign.pauseVersion);
             if (shouldReplace) {
                 const before = Number(freshInv.stock || 0);
                 const after = before - repQty;
@@ -2538,6 +2572,10 @@ app.post('/inventory/delete', requireAdminOrOwner, async (req, res) => {
         await db.runTransaction(async (tx) => {
             const exists = await tx.get("SELECT id FROM inventory WHERE id = ?", [id]);
             if (!exists) { const err = new Error('Barang tidak ditemukan.'); err.statusCode = 404; throw err; }
+            const rows = await readAssignments(tx,getCurrentUtcSqlTimestamp());
+            if (rows.some(a => a.inventory_id === Number(id) && (a.pending || a.moves.length))) {
+                throw Object.assign(new Error('Selesaikan penarikan atau pemakaian barang bekas dahulu.'),{statusCode:409});
+            }
             await tx.run("DELETE FROM inventory_active_assignments WHERE inventory_id = ?", [id]);
             await tx.run("DELETE FROM inventory_usage_cycles WHERE inventory_id = ?", [id]);
             await tx.run("UPDATE stock_history SET inventory_id = NULL WHERE inventory_id = ?", [id]);
@@ -2735,6 +2773,8 @@ app.post('/master/reset-transactions', requireOwner, (req, res) => {
             db.run("DELETE FROM content_commissions");
             db.run("DELETE FROM attendance");
             db.run("DELETE FROM stock_history");
+            db.run("DELETE FROM inventory_usage_pauses");
+            db.run("DELETE FROM inventory_handoffs");
             db.run("DELETE FROM inventory_active_assignments");
             db.run("DELETE FROM inventory_usage_cycles");
             db.run("UPDATE inventory SET stock = 0, active_qty = 0, active_started_at = NULL");
@@ -2920,7 +2960,10 @@ app.post('/master/workers/toggle-bonus', requireOwner, (req, res) => {
 
 app.post('/master/workers/delete', requireOwner, (req, res) => {
     const { id } = req.body;
-    db.run("DELETE FROM workers WHERE id = ?", [id], async () => {
+    db.run(`DELETE FROM workers WHERE id=? AND NOT EXISTS (
+        SELECT 1 FROM inventory_active_assignments a WHERE LOWER(TRIM(a.holder_name))=LOWER(TRIM(workers.name))
+    )`, [id], async function(err) {
+        if (err || !this.changes) return renderMaster(res,'Karyawan masih memiliki riwayat pegangan. Gunakan status Resign agar riwayat tetap tersimpan.');
         try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Master] uploadDbNow error:', e.message); }
         res.redirect('/master');
     });
@@ -3696,7 +3739,15 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 // Start server - 0.0.0.0 untuk Render / Railway / Docker
-app.listen(PORT, '0.0.0.0', () => {
+async function startServer() {
+    if (process.env.RENDER_GIT_COMMIT) {
+        const result = await db.runTransaction(tx => applyInventoryRelease(tx,getCurrentUtcSqlTimestamp()));
+        if (result) console.log('[Stok] Migrasi 30/12/2026:',result);
+    }
+    app.listen(PORT, '0.0.0.0', onListening);
+}
+
+function onListening() {
     console.log(`Server is running at port ${PORT}`);
     
     // Self-test
@@ -3725,5 +3776,10 @@ app.listen(PORT, '0.0.0.0', () => {
             console.error('[Telegram Initial Catch-Up Error]', e.message);
         });
     }, 10 * 1000);
+}
+
+startServer().catch(err => {
+    console.error('[Startup] Gagal menyiapkan data stok:', err.message);
+    process.exitCode = 1;
 });
 
