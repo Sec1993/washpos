@@ -62,7 +62,7 @@
     </div>
     <div class="row">
         <span>Tarif Gaji Harian:</span>
-        <span>Rp <%= (dailyRate || 0).toLocaleString('id-ID') %> / Hari</span>
+        <span><%= payroll.mixed_rates ? 'Sesuai riwayat pembayaran' : 'Rp ' + (dailyRate || 0).toLocaleString('id-ID') + ' / Hari' %></span>
     </div>
     <div class="row fw-bold" style="margin-top: 2px;">
         <span>Subtotal Gaji Kehadiran:</span>
@@ -212,9 +212,21 @@
     <% } %>
 
     <div class="row fw-bold" style="font-size: 15px; margin-top: 6px;">
-        <span>TOTAL GAJI DITERIMA:</span>
+        <span>TOTAL GAJI BERSIH</span>
         <span>Rp <%= grandTotalGaji.toLocaleString('id-ID') %></span>
     </div>
+    <% if (payroll.resigned_on) { %>
+        <div>Hari terakhir kerja <%= payroll.resigned_on.split('-').reverse().join('/') %></div>
+    <% } %>
+    <% if (payroll.remaining === null) { %>
+        <div>Filter memotong periode pembayaran. Periksa rekap lengkap sebelum membayar.</div>
+    <% } else { %>
+        <div class="row"><span>Sudah dibayar</span><span>Rp <%= payroll.paid_amount.toLocaleString('id-ID') %></span></div>
+        <div class="row fw-bold"><span>Sisa gaji</span><span>Rp <%= Math.max(0,grandTotalGaji - payroll.paid_amount).toLocaleString('id-ID') %></span></div>
+        <% payroll.payments.forEach(payment => { %>
+            <div style="font-size:11px"><%= formatWitaDate(payment.paid_at) %> · <%= payment.akun_kas %> · Rp <%= payment.total_paid.toLocaleString('id-ID') %></div>
+        <% }) %>
+    <% } %>
     <hr>
 
     <div class="signatures">

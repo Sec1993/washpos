@@ -164,3 +164,98 @@ test('Hanya pembuat dan owner dapat membatalkan antrean, kiriman lama tidak bisa
     assert.equal((await orders.list()).length, 0);
     await assert.rejects(orders.start(res, id, {license_plate:'DD 1234 Z'}, 'kasir'), {statusCode:409});
 });
+
+const { checkEndDate, payrollReport, paySalary } = require('../payroll');
+
+async function salaryFixture(t) {
+    const { db } = fixture(t);
+    const rules = { lateFineEnabled: true, lateFineAmount: 2000, lateGraceTime: '07:35', lateFineStepMinutes: 5 };
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO workers (name,join_date,daily_salary) VALUES ('Raka','2026-11-01',30000)");
+        await tx.run("INSERT INTO accounts (name,type) VALUES ('Kas Uji','Kas')");
+        await tx.run(`INSERT INTO attendance (worker_name,date,time,type) VALUES
+            ('Raka','2026-12-01','07:36','masuk'),('Raka','2026-12-01','07:50','masuk')`);
+        await tx.run(`INSERT INTO sale_commissions (sale_id,date,worker_name,commission)
+            VALUES (1,'2026-11-30 16:00:00',' RAKA ',4000)`);
+    });
+    const accounting = {
+        getAccountSaldo:async () => 100000,
+        getCurrentUtcSqlTimestamp:() => '2026-12-23 00:20:53',
+        recordDoubleEntryJournal:async (tx,r) => tx.run(
+            'INSERT INTO journals (account_type,debit,credit) VALUES (?,?,0),(?,0,?)',
+            [r.debitAccount,r.amount,r.creditAccount,r.amount])
+    };
+    const read = (from='2026-12-01',to='2026-12-30') => db.readCommitted(tx => payrollReport(tx,from,to,'Raka',rules));
+    const body = {worker_name:'Raka',period_from:'2026-12-01',period_to:'2026-12-23',akun_kas:'Kas Uji',
+        expected_due:'32000',last_payment_id:'0',total_paid:'32000',bonus:'0',late_fine:'2.000',kasbon:'0'};
+    const pay = changes => db.runTransaction(tx => paySalary(tx,{ ...body,...changes },rules,'owner',accounting));
+    return {db,read,pay};
+}
+
+test('Gaji yang dibayar sebelum akhir bulan tetap lunas, riwayat resign tetap tersedia', async t => {
+    const {db,read,pay} = await salaryFixture(t);
+    const end = day => db.runTransaction(async tx => {
+        const w = await tx.get("SELECT * FROM workers WHERE name='Raka'");
+        await checkEndDate(tx,w,w.join_date,day,'2026-12-30');
+        await tx.run("UPDATE workers SET resigned_on=? WHERE id=?",[day,w.id]);
+    });
+    await assert.rejects(end('2026-11-30'),/absen atau komisi/);
+    await assert.rejects(end('2026-12-31'),/hari ini/);
+    await pay();
+    assert.equal((await read()).grandDue,0);
+    await end('2026-12-23');
+    await db.runTransaction(tx => tx.run("UPDATE workers SET daily_salary=40000 WHERE name='Raka'"));
+    const report = await read();
+    assert.equal(report.grandDue,0);
+    assert.equal(report.grandPaid,32000);
+    assert.equal(report.payrollSummary[0].status,'Lunas');
+    assert.equal(report.payrollSummary[0].days_present,1);
+    assert.equal(report.payrollSummary[0].period_to,'2026-12-23');
+    assert.equal((await read('2026-12-24')).payrollSummary.length,0);
+    assert.equal((await read('2027-01-01','2027-01-31')).workers.some(w => w.name==='Raka'),false);
+    await assert.rejects(pay({period_to:'2026-12-30'}),/lunas/);
+    await assert.rejects(pay({period_from:'2026-12-02'}),/memotong/);
+    await assert.rejects(pay({period_to:'2026-12-20'}),/memotong/);
+    await assert.rejects(read('2026-12-31'),/tanggal/);
+});
+
+test('Pembayaran sebagian, pengiriman serentak, kasbon, pelunasan, dan jurnal sesuai kas keluar', async t => {
+    const {db,read,pay} = await salaryFixture(t);
+    const first = {total_paid:'10000',kasbon:'5000',bonus:'1000'};
+    const results = await Promise.allSettled([pay(first),pay(first)]);
+    assert.equal(results.filter(r => r.status==='fulfilled').length,1);
+    assert.match(results.find(r => r.status==='rejected').reason.message,/berubah/);
+    const p = (await read()).payrollSummary[0];
+    assert.equal(p.status,'Dibayar Sebagian');
+    assert.equal(p.remaining,18000);
+    const next = {...first,expected_due:'18000',last_payment_id:String(p.last_payment_id),period_to:'2026-12-30'};
+    await assert.rejects(pay({...next,total_paid:'18001'}),/sisa/);
+    await assert.rejects(pay({...next,total_paid:'-1000'}),/rupiah/);
+    await assert.rejects(pay({...next,bonus:'10000'}),/diubah/);
+    await pay({...next,total_paid:'18000'});
+    const full = await read();
+    assert.equal(full.grandPaid,28000);
+    assert.equal(full.grandDue,0);
+    assert.equal(full.payrollSummary[0].kasbon,5000);
+    assert.equal(full.payrollSummary[0].status,'Lunas');
+    const counts = await db.readCommitted(tx => tx.get(`SELECT (SELECT COUNT(*) FROM payroll_records) payments,
+        (SELECT COUNT(*) FROM expenses) expenses, SUM(debit) debit, SUM(credit) credit FROM journals`));
+    assert.deepEqual(counts,{payments:2,expenses:2,debit:28000,credit:28000});
+});
+
+test('Periode diperpanjang hanya menagih hak tambahan dan mengabaikan pembayaran batal', async t => {
+    const {db,read,pay} = await salaryFixture(t);
+    await pay();
+    await db.runTransaction(async tx => {
+        await tx.run("INSERT INTO attendance (worker_name,date,time,type) VALUES ('Raka','2026-12-24','07:30','masuk')");
+        await tx.run(`INSERT INTO payroll_records (worker_name,period_from,period_to,total_paid,status)
+            VALUES ('Raka','2026-12-01','2026-12-30',30000,'cancelled')`);
+    });
+    const p = (await read()).payrollSummary[0];
+    assert.equal(p.remaining,30000);
+    assert.equal(p.status,'Dibayar Sebagian');
+    assert.equal((await read('2026-12-24')).grandPaid,0);
+    await pay({period_to:'2026-12-30',expected_due:'30000',last_payment_id:String(p.last_payment_id),total_paid:'30000'});
+    assert.equal((await read()).grandDue,0);
+    assert.equal((await read()).grandPaid,62000);
+});

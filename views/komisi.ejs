@@ -38,7 +38,7 @@
                 <select name="worker" class="form-select form-select-sm">
                     <option value="all" <%= selectedWorker==='all'?'selected':'' %>>-- Semua Karyawan --</option>
                     <% workers.forEach(w => { %>
-                        <option value="<%= w.name %>" <%= selectedWorker===w.name?'selected':'' %>><%= w.name %></option>
+                        <option value="<%= w.name %>" <%= selectedWorker===w.name?'selected':'' %>><%= w.name %><%= w.resigned_on ? ' (Resign)' : '' %></option>
                     <% }) %>
                 </select>
             </div>
@@ -96,9 +96,15 @@
         <div class="col-md-3 col-6">
             <div class="card text-bg-success shadow-sm h-100">
                 <div class="card-body">
-                    <div class="text-uppercase small fw-bold opacity-75">Total Gaji Bersih</div>
-                    <h3 class="mb-0 mt-1 fw-bold">Rp <%= (grandTotalGajiBersih || 0).toLocaleString('id-ID') %></h3>
-                    <small class="opacity-75">Kehadiran + Komisi + Bonus<% if (typeof grandTotalLateFine !== 'undefined' && grandTotalLateFine > 0) { %> - Telat Rp <%= grandTotalLateFine.toLocaleString('id-ID') %><% } %></small>
+                    <div class="text-uppercase small fw-bold opacity-75">Sisa Gaji Belum Dibayar</div>
+                    <% if (hasReview) { %>
+                        <strong>Periksa periode</strong>
+                        <small class="d-block">Filter memotong periode pembayaran. Buka rentang lengkap di kolom Status.</small>
+                    <% } else { %>
+                        <h3 class="mb-1 mt-1 fw-bold">Rp <%= grandDue.toLocaleString('id-ID') %></h3>
+                        <small class="d-block">Dibayar Rp <%= grandPaid.toLocaleString('id-ID') %></small>
+                        <small class="d-block">Gaji bersih Rp <%= grandTotalGajiBersih.toLocaleString('id-ID') %></small>
+                    <% } %>
                 </div>
             </div>
         </div>
@@ -132,6 +138,25 @@
     </div>
 
     <!-- Tabel Rekap Gaji Bulanan per Karyawan -->
+    <style>
+        .payroll-table {font-size: .875rem; font-variant-numeric: tabular-nums}
+        .payroll-table > :not(caption) > * > * {padding: .65rem .32rem}
+        .payroll-table .badge.fs-6 {font-size: .875rem !important}
+        .payroll-table th:last-child {max-width: 95px}
+        .payroll-table details {font-size: .8rem}
+        @media (max-width: 1199px) {
+            .payroll-table, .payroll-table tbody {display:block}
+            .payroll-table thead, .payroll-table tfoot, .payroll-table .worker-row td:first-child {display:none}
+            .payroll-table .worker-row {display:grid; grid-template-columns:1fr 1fr; border-bottom:3px solid #d7e4f5}
+            .payroll-table .worker-row td {min-width:0; padding: .65rem; box-shadow:none; text-align:left !important}
+            .payroll-table td[data-label]::before {content:attr(data-label); display:block; color:#536678; font-size:.78rem; font-weight:500; margin-bottom:.2rem}
+            .payroll-table .worker-row td:nth-child(2), .payroll-table .worker-row td:nth-child(11) {grid-row:1; background:#f4f8ff}
+            .payroll-table .worker-row td:nth-child(11) {text-align:right !important}
+            .payroll-table .worker-row td:last-child {grid-column:1 / -1}
+            .payroll-table .worker-row td:last-child .btn {padding:.5rem .75rem !important}
+            .payroll-table .worker-row details div {white-space:normal !important}
+        }
+    </style>
     <div class="card shadow-sm mb-4 border-primary">
         <div class="card-header bg-primary text-white d-flex justify-content-between align-items-center">
             <span class="fw-bold">💵 Daftar Gaji & Komisi per Karyawan (<%= from %> s/d <%= to %>)</span>
@@ -139,7 +164,7 @@
         </div>
         <div class="card-body p-0">
             <div class="table-responsive">
-                <table class="table table-hover table-striped mb-0 align-middle">
+                <table class="table table-hover table-striped mb-0 align-middle payroll-table">
                     <thead class="table-light">
                         <tr>
                             <th style="width: 40px;">No</th>
@@ -153,22 +178,26 @@
                             <th class="text-end">Denda Telat</th>
                             <th class="text-end">Total Gaji Bersih</th>
                             <th class="text-center">Status</th>
-                            <th class="text-center" style="width: 220px;">Aksi</th>
+                            <th class="text-center">Aksi</th>
                         </tr>
                     </thead>
                     <tbody>
                         <% if (payrollSummary.length === 0) { %>
                             <tr>
                                 <td colspan="12" class="text-center text-muted py-4">
-                                    Belum ada data karyawan. Tambahkan karyawan di menu <a href="/master">Master Karyawan</a>.
+                                    Tidak ada karyawan pada periode atau filter ini.
                                 </td>
                             </tr>
                         <% } %>
                         <% payrollSummary.forEach((p, idx) => { %>
-                            <tr>
+                            <tr class="worker-row">
                                 <td class="text-muted"><%= idx + 1 %></td>
                                 <td>
                                     <strong><%= p.name %></strong>
+                                    <% if (p.resigned_on) { %>
+                                        <span class="badge bg-danger">Resign</span>
+                                        <small class="d-block text-muted">Terakhir <%= p.resigned_on.split('-').reverse().join('/') %></small>
+                                    <% } %>
                                     <% if (p.role === 'Admin') { %>
                                         <span class="badge bg-info text-dark ms-1" style="font-size: 10px;">Admin / Kasir</span>
                                     <% } else { %>
@@ -183,7 +212,7 @@
                                         <br><small class="text-muted">📱 <%= p.phone %></small>
                                     <% } %>
                                 </td>
-                                <td class="text-center">
+                                <td data-label="Hari hadir" class="text-center">
                                     <span class="badge bg-success fs-6"><%= p.days_present %> Hari</span>
                                     <% if (p.is_full_attendance) { %>
                                         <br><span class="badge bg-warning text-dark mt-1" style="font-size: 10px;">⭐ Masuk Full</span>
@@ -193,18 +222,20 @@
                                         <br><small class="text-muted" style="font-size: 11px;">Absen Masuk</small>
                                     <% } %>
                                 </td>
-                                <td class="text-end">
-                                    <% if (p.daily_rate > 0) { %>
+                                <td data-label="Tarif harian" class="text-end">
+                                    <% if (p.mixed_rates) { %>
+                                        <small>Tarif sesuai riwayat</small>
+                                    <% } else if (p.daily_rate > 0) { %>
                                         <span class="fw-bold">Rp <%= p.daily_rate.toLocaleString('id-ID') %></span>
                                     <% } else { %>
                                         <span class="badge bg-warning text-dark">Rp 0 (Belum diatur)</span>
                                     <% } %>
                                     <br><small class="text-muted"><a href="/master" style="font-size: 10px;">Ubah</a></small>
                                 </td>
-                                <td class="text-end fw-bold text-primary">
+                                <td data-label="Gaji kehadiran" class="text-end fw-bold text-primary">
                                     Rp <%= p.total_daily_salary.toLocaleString('id-ID') %>
                                 </td>
-                                <td class="text-center">
+                                <td data-label="Motor / Konten" class="text-center">
                                     <% if (p.role === 'Admin') { %>
                                         <span class="badge <%= (p.total_content_count > 0) ? 'bg-info text-dark fs-6' : 'bg-light text-muted border' %>"><%= p.total_content_count || 0 %> konten</span>
                                         <br><small class="text-muted" style="font-size:10px;">Upload Konten</small>
@@ -215,7 +246,7 @@
                                         <% } %>
                                     <% } %>
                                 </td>
-                                <td class="text-end fw-bold text-success">
+                                <td data-label="Komisi" class="text-end fw-bold text-success">
                                     <% if (p.total_komisi > 0) { %>
                                         Rp <%= p.total_komisi.toLocaleString('id-ID') %>
                                         <% if (p.role === 'Admin' && p.total_content_komisi > 0) { %>
@@ -225,15 +256,15 @@
                                         <span class="text-muted">-</span>
                                     <% } %>
                                 </td>
-                                <td class="text-end fw-bold">
-                                    <% if (p.bonus_enabled && p.auto_bonus > 0) { %>
+                                <td data-label="Bonus" class="text-end fw-bold">
+                                    <% if (p.auto_bonus > 0) { %>
                                         <span class="badge bg-warning text-dark fs-6">+ Rp <%= p.auto_bonus.toLocaleString('id-ID') %></span>
                                     <% } else if (p.bonus_enabled) { %>
                                         <span class="badge bg-success bg-opacity-25 text-success border border-success" style="font-size:10px;">Aktif (Rp <%= (p.bonus_rajin || 0).toLocaleString('id-ID') %>)</span>
                                     <% } else { %>
                                         <span class="badge bg-secondary" style="font-size:10px;">Nonaktif</span>
                                     <% } %>
-                                    <% if (p.id) { %>
+                                    <% if (p.id && !p.resigned_on) { %>
                                         <form action="/komisi/worker-bonus-toggle" method="POST" class="mt-1">
                                             <input type="hidden" name="worker_id" value="<%= p.id %>">
                                             <input type="hidden" name="from" value="<%= from %>">
@@ -245,7 +276,7 @@
                                         </form>
                                     <% } %>
                                 </td>
-                                <td class="text-end">
+                                <td data-label="Denda telat" class="text-end">
                                     <% if (p.total_late_fine && p.total_late_fine > 0) { %>
                                         <span class="badge bg-danger">- Rp <%= p.total_late_fine.toLocaleString('id-ID') %></span>
                                         <br><small class="text-danger" style="font-size:10px;"><%= p.late_count %>x (<%= p.total_late_minutes %> mnt)</small>
@@ -253,17 +284,28 @@
                                         <span class="text-muted">-</span>
                                     <% } %>
                                 </td>
-                                <td class="text-end">
+                                <td data-label="Gaji bersih" class="text-end">
                                     <span class="badge bg-success fs-6 px-2 py-1">
                                         Rp <%= p.total_gaji.toLocaleString('id-ID') %>
                                     </span>
+                                    <% if (p.kasbon) { %><small class="d-block">Kasbon −Rp <%= p.kasbon.toLocaleString('id-ID') %></small><% } %>
                                 </td>
                                 <td class="text-center">
-                                    <% if (p.is_paid) { %>
-                                        <span class="badge bg-success">✅ Lunas</span>
-                                        <br><small class="text-muted" style="font-size: 10px;"><%= typeof formatWitaDate === 'function' ? formatWitaDate(p.paid_record.paid_at) : new Date(p.paid_record.paid_at).toLocaleDateString('id-ID', { timeZone: 'Asia/Makassar' }) %></small>
-                                    <% } else { %>
-                                        <span class="badge bg-warning text-dark">⏳ Belum Bayar</span>
+                                    <span class="badge <%= p.is_paid ? 'bg-success' : p.remaining === 0 ? 'bg-secondary' : 'bg-warning text-dark' %>"><%= p.status %></span>
+                                    <% if (p.remaining === null) { %>
+                                        <a class="d-block small" href="/komisi?worker=<%= encodeURIComponent(p.name) %>&from=<%= p.review_from %>&to=<%= p.review_to %>">Buka periode lengkap</a>
+                                    <% } else if (p.payments.length) { %>
+                                        <small class="d-block text-success text-nowrap">Dibayar Rp <%= p.paid_amount.toLocaleString('id-ID') %></small>
+                                        <% if (p.remaining) { %><strong class="d-block small text-nowrap">Sisa Rp <%= p.remaining.toLocaleString('id-ID') %></strong><% } %>
+                                        <details class="small">
+                                            <summary class="text-primary"><%= p.payments.length %> pembayaran</summary>
+                                            <% p.payments.forEach(r => { %>
+                                                <div class="border-top text-nowrap py-1">
+                                                    <%= formatWitaDate(r.paid_at) %><br>Rp <%= r.total_paid.toLocaleString('id-ID') %><br>
+                                                    <%= r.akun_kas %><br><%= r.period_from.split('-').reverse().join('/') %> – <%= r.period_to.split('-').reverse().join('/') %>
+                                                </div>
+                                            <% }) %>
+                                        </details>
                                     <% } %>
                                 </td>
                                 <td class="text-center">
@@ -284,9 +326,11 @@
                                         </button>
 
                                         <!-- Bayar Gaji (Owner) -->
+                                        <% if (p.id && p.remaining > 0) { %>
                                         <button type="button" class="btn btn-xs btn-success py-1 px-2" style="font-size:12px;" onclick='openBayarGajiModal(<%= JSON.stringify(p) %>, "<%= from %>", "<%= to %>")' title="Bayarkan Gaji & Catat ke Pengeluaran">
-                                            💵 Bayar
+                                            <%= p.paid_amount ? 'Bayar sisa' : 'Bayar' %>
                                         </button>
+                                        <% } %>
                                     </div>
                                 </td>
                             </tr>
@@ -304,7 +348,7 @@
                             <td class="text-end text-warning fs-6">Rp <%= (grandTotalBonus || 0).toLocaleString('id-ID') %></td>
                             <td class="text-end text-danger fs-6"><%= (typeof grandTotalLateFine !== 'undefined' && grandTotalLateFine > 0) ? ('-Rp ' + grandTotalLateFine.toLocaleString('id-ID')) : '-' %></td>
                             <td class="text-end text-success fs-5">Rp <%= (grandTotalGajiBersih || 0).toLocaleString('id-ID') %></td>
-                            <td colspan="2"></td>
+                            <td colspan="2" class="text-end"><%= hasReview ? 'Periksa periode' : 'Sisa Rp ' + grandDue.toLocaleString('id-ID') %></td>
                         </tr>
                     </tfoot>
                     <% } %>
@@ -601,14 +645,8 @@
                     <input type="hidden" name="worker_name" id="payWorkerName">
                     <input type="hidden" name="period_from" id="payPeriodFrom">
                     <input type="hidden" name="period_to" id="payPeriodTo">
-                    <input type="hidden" name="days_present" id="payDaysPresent">
-                    <input type="hidden" name="daily_rate" id="payDailyRate">
-                    <input type="hidden" name="total_daily_salary" id="payTotalDailySalary">
-                    <input type="hidden" name="total_motor" id="payTotalMotor">
-                    <input type="hidden" name="total_content_count" id="payTotalContentCount">
-                    <input type="hidden" name="total_commission" id="payTotalCommission">
-                    <input type="hidden" name="late_count" id="payLateCount">
-                    <input type="hidden" name="late_minutes" id="payLateMinutes">
+                    <input type="hidden" name="last_payment_id" id="payLastId">
+                    <input type="hidden" name="expected_due" id="payExpectedDue">
 
                     <div class="alert alert-light border py-2 mb-3">
                         <div class="d-flex justify-content-between mb-1">
@@ -646,10 +684,13 @@
 
                     <div class="mb-3 p-2 bg-success bg-opacity-10 border border-success rounded">
                         <div class="d-flex justify-content-between align-items-center">
-                            <span class="fw-bold text-success">TOTAL GAJI DIBAYARKAN:</span>
+                            <span class="fw-bold text-success">Sisa sebelum pembayaran</span>
                             <h4 class="mb-0 fw-bold text-success" id="displayTotalGajiNet">Rp 0</h4>
                         </div>
-                        <input type="hidden" name="total_paid" id="payTotalPaid" value="0">
+                        <small id="priorPayments" class="d-block mb-2"></small>
+                        <label for="payTotalPaid" class="form-label fw-bold">Bayar sekarang (Rp)</label>
+                        <input type="number" name="total_paid" id="payTotalPaid" class="form-control" min="1" step="1" required oninput="updatePaySaldoHint()">
+                        <small id="afterPayment" class="d-block mt-1"></small>
                     </div>
 
                     <div class="mb-3">
@@ -743,20 +784,20 @@ function scrollToKontenForm(workerName) {
 }
 
 function openBayarGajiModal(p, fromDate, toDate) {
+    document.getElementById('payLastId').value = p.last_payment_id;
+    document.getElementById('payExpectedDue').value = p.remaining;
+    document.getElementById('priorPayments').textContent = 'Sudah dibayar Rp ' + p.paid_amount.toLocaleString('id-ID');
+    document.querySelector('#modalBayarGaji [name=notes]').value = '';
+    for (const id of ['payBonus','payKasbon','payLateFine']) document.getElementById(id).readOnly = !!p.payments.length;
     document.getElementById('payWorkerName').value = p.name;
     document.getElementById('displayWorkerName').textContent = p.name;
-    document.getElementById('displayPeriod').textContent = fromDate + ' s/d ' + toDate;
+    document.getElementById('displayPeriod').textContent = fromDate + ' s/d ' + p.period_to;
     document.getElementById('payPeriodFrom').value = fromDate;
     document.getElementById('payPeriodTo').value = toDate;
 
-    document.getElementById('payDaysPresent').value = p.days_present;
     document.getElementById('displayDays').textContent = p.days_present;
-    document.getElementById('payDailyRate').value = p.daily_rate;
-    document.getElementById('payTotalDailySalary').value = p.total_daily_salary;
     document.getElementById('displayGajiHadir').value = 'Rp ' + p.total_daily_salary.toLocaleString('id-ID');
 
-    document.getElementById('payTotalMotor').value = p.total_motor;
-    document.getElementById('payTotalContentCount').value = p.total_content_count || 0;
     const lblModal = document.getElementById('labelKomisiModal');
     if (lblModal) {
         if (p.role === 'Admin') {
@@ -767,21 +808,18 @@ function openBayarGajiModal(p, fromDate, toDate) {
             lblModal.innerHTML = 'Komisi Cuci (' + p.total_motor + ' motor)';
         }
     }
-    document.getElementById('payTotalCommission').value = p.total_komisi;
     document.getElementById('displayKomisiCuci').value = 'Rp ' + p.total_komisi.toLocaleString('id-ID');
 
-    currentModalBaseGaji = p.total_daily_salary + p.total_komisi;
+    currentModalBaseGaji = p.total_daily_salary + p.total_komisi - p.paid_amount;
     const autoBonus = p.auto_bonus || 0;
     const lateFine = p.total_late_fine || 0;
-    document.getElementById('payLateCount').value = p.late_count || 0;
-    document.getElementById('payLateMinutes').value = p.total_late_minutes || 0;
     document.getElementById('payBonus').value = autoBonus > 0 ? autoBonus.toLocaleString('id-ID') : '0';
-    document.getElementById('payKasbon').value = '0';
+    document.getElementById('payKasbon').value = p.kasbon.toLocaleString('id-ID');
     document.getElementById('payLateFine').value = lateFine > 0 ? lateFine.toLocaleString('id-ID') : '0';
 
     hitungTotalGajiModal();
 
-    const modal = new bootstrap.Modal(document.getElementById('modalBayarGaji'));
+    const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('modalBayarGaji'));
     modal.show();
 }
 
@@ -797,7 +835,11 @@ function hitungTotalGajiModal() {
     const totalNet = Math.max(0, currentModalBaseGaji + bonus - kasbon - lateFine);
 
     document.getElementById('displayTotalGajiNet').textContent = 'Rp ' + totalNet.toLocaleString('id-ID');
-    document.getElementById('payTotalPaid').value = totalNet;
+    const amount = document.getElementById('payTotalPaid');
+    amount.max = totalNet;
+    amount.min = totalNet === 0 ? 0 : 1;
+    amount.value = totalNet;
+    amount.setCustomValidity(currentModalBaseGaji + bonus < kasbon + lateFine ? 'Potongan melebihi gaji.' : '');
     updatePaySaldoHint();
 }
 
@@ -809,6 +851,9 @@ function updatePaySaldoHint() {
     if (!opt) { hint.textContent = ''; return; }
     const saldo = Number(opt.getAttribute('data-saldo') || 0);
     const totalNet = Number(document.getElementById('payTotalPaid').value || 0);
+    const left = Number(document.getElementById('payTotalPaid').max) - totalNet;
+    document.getElementById('afterPayment').textContent = left < 0 ? 'Nominal melebihi sisa gaji.'
+        : 'Sisa setelah pembayaran Rp ' + left.toLocaleString('id-ID');
     if (totalNet > 0 && saldo < totalNet) {
         const kurang = totalNet - saldo;
         hint.className = 'small mt-1 fw-semibold text-danger';
@@ -828,7 +873,7 @@ function kirimWaGaji(p, fromDate, toDate) {
         : `🏍 *Komisi Cuci Motor:* ${p.total_motor} Unit = *Rp ${(p.total_komisi_cuci !== undefined ? p.total_komisi_cuci : p.total_komisi).toLocaleString('id-ID')}*\n` + ((p.total_content_count && p.total_content_count > 0) ? `🎬 *Komisi Upload Konten:* ${p.total_content_count} Konten = *Rp ${(p.total_content_komisi || 0).toLocaleString('id-ID')}*\n` : '');
 
     const bonusText = (p.auto_bonus && p.auto_bonus > 0)
-        ? `🎁 *Bonus Kehadiran Penuh (Rajin):* +Rp ${p.auto_bonus.toLocaleString('id-ID')}\n`
+        ? `🎁 *Bonus:* +Rp ${p.auto_bonus.toLocaleString('id-ID')}\n`
         : ``;
 
     const lateText = (p.total_late_fine && p.total_late_fine > 0)
@@ -840,12 +885,14 @@ function kirimWaGaji(p, fromDate, toDate) {
         `Berikut rincian Rekap Gaji Anda di *Prime Motowash*:\n` +
         `🗓 *Periode:* ${fromDate} s/d ${toDate}\n` +
         `👤 *Jabatan:* ${p.role === 'Admin' ? 'Admin / Kasir' : 'Pencuci Motor'}\n\n` +
-        `📌 *Rincian Kehadiran:* ${p.days_present} Hari Masuk × Rp ${p.daily_rate.toLocaleString('id-ID')} = *Rp ${p.total_daily_salary.toLocaleString('id-ID')}*\n` +
+        `📌 *Rincian Kehadiran:* ${p.days_present} hari masuk = *Rp ${p.total_daily_salary.toLocaleString('id-ID')}*\n` +
         komisiText +
         bonusText +
         lateText +
+        (p.kasbon ? `Potongan kasbon Rp ${p.kasbon.toLocaleString('id-ID')}\n` : '') +
         `-----------------------------------------\n` +
         `💰 *TOTAL GAJI BERSIH:* *Rp ${p.total_gaji.toLocaleString('id-ID')}*\n\n` +
+        (p.remaining === null ? '' : `Sudah dibayar Rp ${p.paid_amount.toLocaleString('id-ID')} · Sisa Rp ${p.remaining.toLocaleString('id-ID')}\n\n`) +
         `Terima kasih atas kerja keras Anda! 🙏✨`
     );
 

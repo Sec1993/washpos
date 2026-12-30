@@ -105,7 +105,14 @@
                             <% workers.forEach((w, i) => { %>
                             <tr>
                                 <td><%= i+1 %></td>
-                                <td class="fw-bold"><%= w.name %></td>
+                                <td class="fw-bold"><%= w.name %><br>
+                                    <% if (w.resigned_on) { %>
+                                        <span class="badge bg-danger">Resign</span>
+                                        <small class="d-block text-muted fw-normal"><%= w.resigned_on.split('-').reverse().join('/') %></small>
+                                    <% } else { %>
+                                        <span class="badge bg-success">Aktif</span>
+                                    <% } %>
+                                </td>
                                 <td>
                                     <% if (w.role === 'Admin') { %>
                                         <span class="badge bg-info text-dark">Admin</span>
@@ -952,6 +959,20 @@ async function testTelegram() {
                 </div>
                 <div class="modal-body">
                     <input type="hidden" name="id" id="editWorkerId">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6">
+                            <label for="editWorkerStatus" class="form-label fw-bold">Status kerja</label>
+                            <select id="editWorkerStatus" name="employment_status" class="form-select" onchange="syncEndDate()">
+                                <option value="active">Aktif</option>
+                                <option value="resigned">Resign</option>
+                            </select>
+                        </div>
+                        <div class="col-6" id="endDateGroup" hidden>
+                            <label for="editWorkerEnd" class="form-label fw-bold">Hari terakhir kerja</label>
+                            <input type="date" class="form-control" id="editWorkerEnd" name="resigned_on" max="<%= todayWita %>">
+                        </div>
+                        <small class="text-muted">Pilih Resign agar riwayat tetap tersimpan. Gaji dihitung sampai hari terakhir kerja. Akun login dikelola terpisah.</small>
+                    </div>
                     <div class="mb-3">
                         <label class="form-label fw-bold">Nama Karyawan / Admin <span class="text-danger">*</span></label>
                         <input type="text" name="name" id="editWorkerName" class="form-control" required minlength="2">
@@ -1018,7 +1039,16 @@ async function testTelegram() {
 </div>
 
 <script>
+function syncEndDate() {
+    const retired = document.getElementById('editWorkerStatus').value === 'resigned';
+    document.getElementById('endDateGroup').hidden = !retired;
+    document.getElementById('editWorkerEnd').required = retired;
+    document.getElementById('editWorkerEnd').disabled = !retired;
+}
 function openEditWorkerModal(worker) {
+    document.getElementById('editWorkerStatus').value = worker.resigned_on ? 'resigned' : 'active';
+    document.getElementById('editWorkerEnd').value = worker.resigned_on || '';
+    syncEndDate();
     document.getElementById('editWorkerId').value = worker.id;
     document.getElementById('editWorkerName').value = worker.name || '';
     document.getElementById('editWorkerRole').value = worker.role || 'Pencuci';

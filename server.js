@@ -12,6 +12,7 @@ const cloudSync = require('./cloudSync');
 const orders = require('./washOrders')(db, cloudSync);
 const { plateKey, plateKeys, customerStats } = require('./customers');
 const { cashHistory, QRIS_JOURNALS } = require('./cashHistory');
+const { normalizeOffDay, getDateWeekdayName, evaluateLateFineForAttendance, checkEndDate, payrollReport, paySalary } = require('./payroll');
 const readRows = require('node:util').promisify(db.all.bind(db));
 const telegram = require('./telegram');
 
@@ -656,10 +657,14 @@ app.post('/absen', requireLogin, absenUpload.single('photo'), async (req, res) =
         const t = (type==='keluar' ? 'keluar' : 'masuk');
         if (!req.file) return res.status(400).send('Validasi gagal: Foto selfie wajib diambil dari kamera aplikasi. <a href="/absen">Kembali</a>');
 
-        const workers = await new Promise((resolve) => db.all("SELECT name, off_day FROM workers", (e, rows) => resolve(rows || [])));
+        const workers = await readRows("SELECT name, off_day, resigned_on FROM workers");
         const lockedWorkerName = resolveLockedWorkerName(req.session.user, workers);
         const lockedWorkerObj = workers.find(w => (w.name || '').toLowerCase().trim() === lockedWorkerName.toLowerCase().trim());
         const lockedWorkerOffDay = lockedWorkerObj ? normalizeOffDay(lockedWorkerObj.off_day) : '';
+        if (lockedWorkerObj?.resigned_on && lockedWorkerObj.resigned_on < getWitaDateStr()) {
+            try { fs.unlinkSync(req.file.path); } catch {}
+            return res.status(403).send('Karyawan sudah resign. Absen tidak disimpan.');
+        }
         if (worker_name && worker_name.trim() && worker_name.trim().toLowerCase() !== lockedWorkerName.toLowerCase()) {
             try { fs.unlinkSync(req.file.path); } catch(e){}
             return res.status(403).send(`Validasi gagal: 1 akun hanya dapat absen untuk 1 nama (${lockedWorkerName}). Untuk mengabsen "${worker_name.trim()}", wajib login menggunakan akunnya masing-masing. <a href="/absen">Kembali</a>`);
@@ -795,6 +800,7 @@ app.post('/absen/manual', requireOwner, async (req, res) => {
             : [{ type: (mode === 'keluar' ? 'keluar' : 'masuk'), time: (mode === 'keluar' ? tOut : tIn) }];
 
         const targetWorker = worker_name.trim();
+        if (await pastLastDay(targetWorker, cleanDate)) return res.status(400).send('Tanggal absen melewati hari terakhir kerja.');
         const userRow = await new Promise((resolve) => {
             db.get("SELECT id, username FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1", [targetWorker], (e, r) => resolve(r || null));
         });
@@ -1016,7 +1022,7 @@ app.get('/sales', requireAdminOrOwner, async (req, res) => {
     const whereClause = where.length ? "WHERE " + where.join(" AND ") : "";
 
     db.all("SELECT * FROM services WHERE isActive=1 ORDER BY price ASC, name ASC", (err, services) => {
-        db.all("SELECT * FROM workers WHERE COALESCE(role, 'Pencuci') = 'Pencuci' ORDER BY name ASC", (err, workers) => {
+        db.all("SELECT * FROM workers WHERE COALESCE(role, 'Pencuci') = 'Pencuci' AND (resigned_on IS NULL OR resigned_on >= ?) ORDER BY name ASC", [getWitaDateStr()], (err, workers) => {
             db.all("SELECT * FROM accounts WHERE (name='Kas Kecil' OR type='QRIS') ORDER BY type, name ASC", (e, akunBayar)=>{
                 db.all("SELECT * FROM journals WHERE account_type IN ('Kas Kecil','Kas')", (e, kasRows)=>{
                     let kasKecil=0;
@@ -1325,6 +1331,12 @@ app.post('/sales', requireAdminOrOwner, upload.fields([
                 const txResult = await db.runTransaction(async (tx) => {
                     const previousId = await orders.guardPayment(tx, req.body, clientTxId);
                     if (previousId) return { id: previousId, deduplicated: true };
+                    const assigned = new Set([...motorWorkers, worker_name, req.body.addon_worker]
+                        .filter(Boolean).map(name => String(name).trim().toLowerCase()));
+                    const retired = await tx.all('SELECT name FROM workers WHERE resigned_on < ?', [getWitaDateStr()]);
+                    if (retired.some(w => assigned.has(w.name.trim().toLowerCase()))) {
+                        throw Object.assign(new Error('Pencuci sudah resign. Pilih pencuci aktif.'), {statusCode:400});
+                    }
                     const recentDup = !req.body.order_id && await tx.get(
                         `SELECT id FROM sales
                          WHERE LOWER(TRIM(customer_name)) = LOWER(TRIM(?))
@@ -1878,7 +1890,7 @@ async function computeInventoryUsageData() {
         new Promise((resolve) => db.all("SELECT * FROM inventory ORDER BY category ASC, name ASC", (e, rows) => resolve(rows || []))),
         new Promise((resolve) => db.all("SELECT * FROM inventory_active_assignments ORDER BY inventory_id ASC, CASE WHEN holder_name = 'Outlet (Umum)' THEN 0 ELSE 1 END, holder_name ASC", (e, rows) => resolve(rows || []))),
         new Promise((resolve) => db.all("SELECT * FROM inventory_usage_cycles ORDER BY ended_at DESC, id DESC", (e, rows) => resolve(rows || []))),
-        new Promise((resolve) => db.all("SELECT id, name, role, join_date FROM workers ORDER BY CASE WHEN role = 'Pencuci' THEN 1 ELSE 2 END, id ASC", (e, rows) => resolve(rows || [])))
+        new Promise((resolve) => db.all("SELECT id, name, role, join_date FROM workers WHERE resigned_on IS NULL OR resigned_on >= ? ORDER BY CASE WHEN role = 'Pencuci' THEN 1 ELSE 2 END, id ASC", [getWitaDateStr()], (e, rows) => resolve(rows || [])))
     ]);
 
     const cyclesByInv = new Map();
@@ -2159,7 +2171,7 @@ app.post('/inventory/add', requireAdminOrOwner, (req, res) => {
     const admin = req.session.user.username;
     const trimmedName = name.trim();
 
-    db.all("SELECT name FROM workers WHERE role = 'Pencuci' ORDER BY id ASC", async (wErr, pencuciRows) => {
+    db.all("SELECT name FROM workers WHERE role = 'Pencuci' AND (resigned_on IS NULL OR resigned_on >= ?) ORDER BY id ASC", [getWitaDateStr()], async (wErr, pencuciRows) => {
         let targetHolders = [];
         if (shouldStartNow) {
             if (chosenHolder === 'ALL_PENCUCI') {
@@ -2846,9 +2858,13 @@ app.post('/master/workers/update', requireOwner, async (req, res) => {
             const dup = await tx.get("SELECT id FROM workers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND id != ?", [newName, id]);
             if (dup) { const err = new Error('Validasi gagal: Nama karyawan sudah digunakan oleh karyawan lain.'); err.statusCode = 400; throw err; }
             const finalJoinDate = (join_date && String(join_date).trim()) ? String(join_date).trim() : (oldWorker.join_date || getWitaDateStr());
+            const endDate = req.body.employment_status === 'active' ? null
+                : req.body.employment_status === 'resigned' ? req.body.resigned_on : oldWorker.resigned_on;
+            if (req.body.employment_status === 'resigned' && !endDate) throw new Error('Isi hari terakhir kerja.');
+            await checkEndDate(tx, oldWorker, finalJoinDate, endDate, getWitaDateStr());
             await tx.run(
-                "UPDATE workers SET name = ?, join_date = ?, daily_salary = ?, phone = ?, role = ?, bonus_rajin = ?, bonus_enabled = ?, off_day = ? WHERE id = ?",
-                [newName, finalJoinDate, finalDailySalary, cleanPhone, cleanRole, finalBonusRajin, bonusEnabledVal, cleanOffDay, id]
+                "UPDATE workers SET name = ?, join_date = ?, daily_salary = ?, phone = ?, role = ?, bonus_rajin = ?, bonus_enabled = ?, off_day = ?, resigned_on = ? WHERE id = ?",
+                [newName, finalJoinDate, finalDailySalary, cleanPhone, cleanRole, finalBonusRajin, bonusEnabledVal, cleanOffDay, endDate, id]
             );
 
             const oldName = String(oldWorker.name || '').trim();
@@ -3275,472 +3291,58 @@ function getDefaultPayrollPeriod(nowWita) {
     return { from, to: todayStr, todayStr };
 }
 
-const WEEKDAY_NAMES_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
-
-function normalizeOffDay(val) {
-    if (!val) return '';
-    const s = String(val).trim().toLowerCase();
-    const match = WEEKDAY_NAMES_ID.find(d => d.toLowerCase() === s);
-    return match || '';
-}
-
-function getDateWeekdayName(dateStr) {
-    if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(String(dateStr).trim())) return '';
-    const parts = String(dateStr).trim().slice(0, 10).split('-').map(n => parseInt(n, 10));
-    if (parts.length !== 3 || parts.some(isNaN)) return '';
-    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
-    return WEEKDAY_NAMES_ID[d.getUTCDay()] || '';
-}
-
-function computeAttendanceTarget(from, to, offDay = '') {
-    const parseYmdUtc = (str) => {
-        const p = String(str || '').trim().slice(0, 10).split('-').map(n => parseInt(n, 10));
-        if (p.length !== 3 || p.some(isNaN)) return null;
-        return Date.UTC(p[0], p[1] - 1, p[2]);
+async function getPayrollSettings(tx = { all: readRows }) {
+    const keys = [
+        'full_attendance_bonus', 'full_attendance_bonus_enabled', 'admin_content_commission',
+        'late_fine_enabled', 'late_fine_start_date', 'work_start_time',
+        'late_grace_time', 'late_fine_step_minutes', 'late_fine_amount'
+    ];
+    const rows = await tx.all(`SELECT key, value FROM settings WHERE key IN (${keys.map(() => '?').join(',')})`, keys);
+    const map = {};
+    (rows || []).forEach(r => map[r.key] = r.value);
+    const fullBonusNominal = map.full_attendance_bonus !== undefined ? (parseRupiah(map.full_attendance_bonus) || 0) : 150000;
+    const fullBonusEnabled = map.full_attendance_bonus_enabled === '1';
+    const adminContentCommission = map.admin_content_commission !== undefined ? (parseRupiah(map.admin_content_commission) || 0) : 10000;
+    const lateFineEnabled = map.late_fine_enabled !== '0';
+    const lateFineStartDate = map.late_fine_start_date || '2026-12-01';
+    const workStartTime = map.work_start_time || '07:30';
+    const lateGraceTime = map.late_grace_time || '07:35';
+    const lateFineStepMinutes = Math.max(1, parseInt(map.late_fine_step_minutes || '5', 10) || 5);
+    const lateFineAmount = map.late_fine_amount !== undefined ? (parseRupiah(map.late_fine_amount) || 0) : 2000;
+    return {
+        fullBonusNominal,
+        fullBonusEnabled,
+        adminContentCommission,
+        lateFineEnabled,
+        lateFineStartDate,
+        workStartTime,
+        lateGraceTime,
+        lateFineStepMinutes,
+        lateFineAmount
     };
-    const msFrom = parseYmdUtc(from);
-    const msTo = parseYmdUtc(to);
-    if (msFrom === null || msTo === null || msTo < msFrom) {
-        return { totalCalendarDays: 1, offDays: 0, targetWorkingDays: 1 };
-    }
-    const dayMs = 24 * 60 * 60 * 1000;
-    const totalCalendarDays = Math.round((msTo - msFrom) / dayMs) + 1;
-    const normOff = normalizeOffDay(offDay);
-    let offDays = 0;
-    if (normOff) {
-        const targetIdx = WEEKDAY_NAMES_ID.indexOf(normOff);
-        for (let t = msFrom; t <= msTo; t += dayMs) {
-            if (new Date(t).getUTCDay() === targetIdx) offDays += 1;
-        }
-    } else {
-        offDays = Math.floor(totalCalendarDays / 7);
-    }
-    const targetWorkingDays = Math.max(1, totalCalendarDays - offDays);
-    return { totalCalendarDays, offDays, targetWorkingDays };
-}
-
-function parseTimeToMinutes(timeStr, fallbackMinutes = 455) {
-    if (!timeStr) return fallbackMinutes;
-    const m = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})/);
-    if (!m) return fallbackMinutes;
-    const h = parseInt(m[1], 10);
-    const min = parseInt(m[2], 10);
-    if (isNaN(h) || isNaN(min) || h < 0 || h > 23 || min < 0 || min > 59) return fallbackMinutes;
-    return h * 60 + min;
-}
-
-function evaluateLateFineForAttendance(row, rules, workerOffDay = '') {
-    const res = {
-        applicable: false,
-        beforeStartDate: false,
-        isScheduledOffDay: false,
-        onTime: true,
-        lateMinutes: 0,
-        lateBlocks: 0,
-        fineAmount: 0,
-        rawFineAmount: 0,
-        waived: Number(row && row.late_fine_waived) === 1
-    };
-    if (!row || row.type !== 'masuk') return res;
-    const attDate = String(row.date || '').trim().slice(0, 10);
-    const normOff = normalizeOffDay(workerOffDay);
-    if (normOff && attDate && getDateWeekdayName(attDate) === normOff) {
-        res.isScheduledOffDay = true;
-        return res;
-    }
-    if (!rules || !rules.lateFineEnabled) return res;
-    if (!attDate || attDate < (rules.lateFineStartDate || '2026-12-01')) {
-        res.beforeStartDate = true;
-        return res;
-    }
-    res.applicable = true;
-
-    const checkInMins = parseTimeToMinutes(row.time, 0);
-    const graceMins = parseTimeToMinutes(rules.lateGraceTime, 7 * 60 + 35);
-    const step = Math.max(1, parseInt(rules.lateFineStepMinutes || 5, 10) || 5);
-    const rate = Math.max(0, parseInt(rules.lateFineAmount || 2000, 10) || 0);
-
-    const diffMins = checkInMins - graceMins;
-    if (diffMins <= 0) return res;
-
-    res.onTime = false;
-    res.lateMinutes = diffMins;
-    res.lateBlocks = Math.ceil(diffMins / step);
-    const rawFine = res.lateBlocks * rate;
-    res.rawFineAmount = rawFine;
-    res.fineAmount = res.waived ? 0 : rawFine;
-    return res;
-}
-
-function getPayrollSettings() {
-    return new Promise((resolve) => {
-        const keys = [
-            'full_attendance_bonus', 'full_attendance_bonus_enabled', 'admin_content_commission',
-            'late_fine_enabled', 'late_fine_start_date', 'work_start_time',
-            'late_grace_time', 'late_fine_step_minutes', 'late_fine_amount'
-        ];
-        db.all(`SELECT key, value FROM settings WHERE key IN (${keys.map(() => '?').join(',')})`, keys, (err, rows) => {
-            const map = {};
-            (rows || []).forEach(r => map[r.key] = r.value);
-            const fullBonusNominal = map.full_attendance_bonus !== undefined ? (parseRupiah(map.full_attendance_bonus) || 0) : 150000;
-            const fullBonusEnabled = map.full_attendance_bonus_enabled === '1';
-            const adminContentCommission = map.admin_content_commission !== undefined ? (parseRupiah(map.admin_content_commission) || 0) : 10000;
-            const lateFineEnabled = map.late_fine_enabled !== '0';
-            const lateFineStartDate = map.late_fine_start_date || '2026-12-01';
-            const workStartTime = map.work_start_time || '07:30';
-            const lateGraceTime = map.late_grace_time || '07:35';
-            const lateFineStepMinutes = Math.max(1, parseInt(map.late_fine_step_minutes || '5', 10) || 5);
-            const lateFineAmount = map.late_fine_amount !== undefined ? (parseRupiah(map.late_fine_amount) || 0) : 2000;
-            resolve({
-                fullBonusNominal,
-                fullBonusEnabled,
-                adminContentCommission,
-                lateFineEnabled,
-                lateFineStartDate,
-                workStartTime,
-                lateGraceTime,
-                lateFineStepMinutes,
-                lateFineAmount
-            });
-        });
-    });
 }
 
 // Routes - Rekap Komisi Pencuci & Penggajian Terintegrasi Absen (Khusus Owner)
+function payrollError(res, err) {
+    if (err.statusCode === 400) return res.status(400).send(escapeHtml(err.message) + ' <a href="/komisi">Kembali ke Gaji</a>');
+    console.error('[Payroll]', err);
+    res.status(500).send('Tidak dapat memproses data gaji. Periksa riwayat pembayaran sebelum mencoba lagi.');
+}
+
 app.get('/komisi', requireOwner, async (req, res) => {
-    let { from, to, worker, tab } = req.query;
-    const nowWita = getWitaTime();
-    const defPeriod = getDefaultPayrollPeriod(nowWita);
-    const todayStr = defPeriod.todayStr;
-    if (!from) from = defPeriod.from;
-    if (!to) to = defPeriod.to;
-    const activeTab = tab || 'payroll';
-
-    let where = ["date(date) >= date(?)", "date(date) <= date(?)"];
-    let params = [from, to];
-
-    if (worker && worker.trim() && worker !== 'all') {
-        where.push("worker_name = ?");
-        params.push(worker.trim());
-    }
-
-    const whereClause = "WHERE " + where.join(" AND ");
-    const payrollSettings = await getPayrollSettings();
-
-    db.all("SELECT * FROM workers ORDER BY CASE WHEN role='Admin' THEN 1 ELSE 2 END, name ASC", (err, workers) => {
-        const workerList = workers || [];
-        const workerOffMap = {};
-        workerList.forEach(w => {
-            if (w.name) workerOffMap[w.name.toLowerCase().trim()] = normalizeOffDay(w.off_day);
+    const defaults = getDefaultPayrollPeriod(getWitaTime());
+    const from = req.query.from || defaults.from, to = req.query.to || defaults.to;
+    const { worker = 'all', tab = 'payroll' } = req.query;
+    try {
+        const report = await db.readCommitted(async tx => payrollReport(tx, from, to, worker, await getPayrollSettings(tx)));
+        const { accounts } = await getAccountsWithSaldo(db, 'id ASC');
+        res.render('komisi', {
+            ...report, accountOptions: accounts, from, to, activeTab: tab, selectedWorker: worker,
+            todayStr: defaults.todayStr,
+            successMsg: req.query.paid ? 'Pembayaran gaji berhasil dicatat. Sisa gaji telah diperbarui.'
+                : req.query.konten_saved ? 'Komisi upload konten berhasil ditambahkan ke rekap dan slip gaji.' : req.query.msg || null
         });
-
-        // 1. Hitung Hari Hadir & Denda Keterlambatan dari Absensi (tipe masuk) per Karyawan
-        const attSql = `
-            SELECT 
-                id,
-                COALESCE(NULLIF(TRIM(worker_name), ''), username) as worker_identifier,
-                date,
-                time,
-                type,
-                late_fine_waived,
-                late_fine_note
-            FROM attendance
-            WHERE date(date) >= date(?) AND date(date) <= date(?) AND type = 'masuk'
-            ORDER BY date ASC, time ASC, id ASC
-        `;
-        db.all(attSql, [from, to], (errAtt, attRows) => {
-            const attMap = {};
-            const lateMap = {};
-            const seenWorkerDates = new Set();
-            const allLateRows = [];
-
-            (attRows || []).forEach(r => {
-                if (!r.worker_identifier) return;
-                const key = r.worker_identifier.toLowerCase().trim();
-                const dayKey = `${key}::${r.date}`;
-                if (seenWorkerDates.has(dayKey)) return;
-                seenWorkerDates.add(dayKey);
-
-                attMap[key] = (attMap[key] || 0) + 1;
-                if (!lateMap[key]) {
-                    lateMap[key] = { late_count: 0, total_late_minutes: 0, total_late_fine: 0, details: [] };
-                }
-
-                const evalLate = evaluateLateFineForAttendance(r, payrollSettings, workerOffMap[key] || '');
-                if (!evalLate.onTime) {
-                    if (!evalLate.waived) {
-                        lateMap[key].late_count += 1;
-                        lateMap[key].total_late_minutes += evalLate.lateMinutes;
-                        lateMap[key].total_late_fine += evalLate.fineAmount;
-                    }
-                    const detailObj = {
-                        id: r.id,
-                        worker_name: r.worker_identifier.trim(),
-                        date: r.date,
-                        time: r.time,
-                        late_minutes: evalLate.lateMinutes,
-                        fine_amount: evalLate.fineAmount,
-                        raw_fine_amount: evalLate.rawFineAmount,
-                        waived: evalLate.waived,
-                        note: r.late_fine_note || ''
-                    };
-                    lateMap[key].details.push(detailObj);
-                    allLateRows.push(detailObj);
-                }
-            });
-            allLateRows.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
-
-            // 2. Hitung Komisi & Unit Motor dari Sales per Karyawan (Query sale_commissions WITA)
-            let whereComm = ["date(datetime(sc.date, '+8 hours')) >= date(?)", "date(datetime(sc.date, '+8 hours')) <= date(?)"];
-            let paramsComm = [from, to];
-            if (worker && worker.trim() && worker !== 'all') {
-                whereComm.push("LOWER(TRIM(sc.worker_name)) = LOWER(TRIM(?))");
-                paramsComm.push(worker.trim());
-            }
-            const whereClauseComm = "WHERE " + whereComm.join(" AND ");
-
-            const summarySql = `
-                SELECT 
-                    MIN(TRIM(sc.worker_name)) as worker_name,
-                    COUNT(CASE WHEN sc.motor_index > 0 THEN 1 END) as total_motor,
-                    COALESCE(SUM(sc.price), 0) as total_omzet,
-                    COALESCE(SUM(sc.commission), 0) as total_komisi
-                FROM sale_commissions sc
-                ${whereClauseComm}
-                GROUP BY LOWER(TRIM(sc.worker_name))
-                ORDER BY total_komisi DESC, total_motor DESC
-            `;
-            db.all(summarySql, paramsComm, (errSum, workerSummary) => {
-                const salesMap = {};
-                let grandTotalMotor = 0;
-                let grandTotalOmzet = 0;
-                let grandTotalKomisiCuci = 0;
-
-                (workerSummary || []).forEach(w => {
-                    grandTotalMotor += w.total_motor;
-                    grandTotalOmzet += w.total_omzet;
-                    grandTotalKomisiCuci += w.total_komisi;
-                    if (w.worker_name) {
-                        salesMap[w.worker_name.toLowerCase().trim()] = w;
-                    }
-                });
-
-                // 2b. Hitung Komisi Upload Konten Admin dalam periode (Rp 10.000/konten)
-                let whereKonten = ["date(date) >= date(?)", "date(date) <= date(?)"];
-                let paramsKonten = [from, to];
-                if (worker && worker.trim() && worker !== 'all') {
-                    whereKonten.push("LOWER(TRIM(worker_name)) = LOWER(TRIM(?))");
-                    paramsKonten.push(worker.trim());
-                }
-                const whereClauseKonten = "WHERE " + whereKonten.join(" AND ");
-
-                db.all(`SELECT * FROM content_commissions ${whereClauseKonten} ORDER BY date DESC, id DESC`, paramsKonten, (errKon, contentRows) => {
-                    const contentList = contentRows || [];
-                    const contentMap = {};
-                    let grandTotalContentCount = 0;
-                    let grandTotalContentKomisi = 0;
-
-                    contentList.forEach(c => {
-                        const key = (c.worker_name || '').toLowerCase().trim();
-                        const cnt = Number(c.content_count || 0);
-                        const kom = Number(c.total_commission || 0);
-                        grandTotalContentCount += cnt;
-                        grandTotalContentKomisi += kom;
-                        if (key) {
-                            if (!contentMap[key]) contentMap[key] = { total_content_count: 0, total_content_komisi: 0 };
-                            contentMap[key].total_content_count += cnt;
-                            contentMap[key].total_content_komisi += kom;
-                        }
-                    });
-
-                    // 3. Ambil data riwayat pembayaran gaji pada periode ini
-                    db.all("SELECT * FROM payroll_records WHERE date(period_from) = date(?) AND date(period_to) = date(?)", [from, to], (errPay, payRecords) => {
-                        const payMap = {};
-                        (payRecords || []).forEach(p => {
-                            if (p.worker_name) {
-                                payMap[p.worker_name.toLowerCase().trim()] = p;
-                            }
-                        });
-
-                        const { fullBonusNominal, fullBonusEnabled, adminContentCommission } = payrollSettings;
-                        const { totalCalendarDays, offDays, targetWorkingDays } = computeAttendanceTarget(from, to);
-
-                        // Gabungkan pekerja yang punya data komisi/absen tapi belum terdaftar di tabel workers
-                        const existingNames = new Set(workerList.map(w => (w.name || '').toLowerCase().trim()));
-                        (workerSummary || []).forEach(ws => {
-                            if (ws.worker_name && !existingNames.has(ws.worker_name.toLowerCase().trim())) {
-                                existingNames.add(ws.worker_name.toLowerCase().trim());
-                                workerList.push({
-                                    id: null,
-                                    name: ws.worker_name,
-                                    role: 'Pencuci',
-                                    phone: '',
-                                    join_date: '-',
-                                    daily_salary: 0
-                                });
-                            }
-                        });
-                        Object.keys(attMap).forEach(attKey => {
-                            if (attKey && !existingNames.has(attKey)) {
-                                existingNames.add(attKey);
-                                workerList.push({
-                                    id: null,
-                                    name: attKey.charAt(0).toUpperCase() + attKey.slice(1),
-                                    role: 'Pencuci',
-                                    phone: '',
-                                    join_date: '-',
-                                    daily_salary: 0
-                                });
-                            }
-                        });
-
-                        // 4. Susun Payroll Summary Gabungan (Kehadiran Absen + Komisi Cuci + Komisi Konten Admin + Bonus Kehadiran - Denda Telat)
-                        const workerFilterKey = (worker && worker.trim() && worker !== 'all') ? worker.trim().toLowerCase() : '';
-                        const grandTotalKomisi = grandTotalKomisiCuci + grandTotalContentKomisi;
-
-                        const allPayrollSummary = workerList.map(w => {
-                            const key = (w.name || '').toLowerCase().trim();
-                            const days = attMap[key] || 0;
-                            const lateStats = lateMap[key] || { late_count: 0, total_late_minutes: 0, total_late_fine: 0, details: [] };
-                            const dailyRate = w.daily_salary || 0;
-                            const totalDailySalary = days * dailyRate;
-                            const salesData = salesMap[key] || { total_motor: 0, total_omzet: 0, total_komisi: 0 };
-                            const contentData = contentMap[key] || { total_content_count: 0, total_content_komisi: 0 };
-                            const totalKomisiWorker = salesData.total_komisi + contentData.total_content_komisi;
-
-                            // Target hari kerja per karyawan (sesuai hari off mingguan masing-masing)
-                            const workerOffDay = normalizeOffDay(w.off_day);
-                            const wTarget = computeAttendanceTarget(from, to, workerOffDay);
-                            // Bonus Masuk Full diatur per akun karyawan (w.bonus_enabled === 1)
-                            const workerBonusEnabled = Number(w.bonus_enabled) === 1;
-                            const isFull = workerBonusEnabled && (days >= wTarget.targetWorkingDays) && (wTarget.totalCalendarDays >= 14);
-                            const workerBonus = (w.bonus_rajin !== undefined && w.bonus_rajin !== null && !isNaN(w.bonus_rajin)) ? w.bonus_rajin : fullBonusNominal;
-                            const autoBonus = isFull ? workerBonus : 0;
-                            const totalGaji = Math.max(0, totalDailySalary + totalKomisiWorker + autoBonus - lateStats.total_late_fine);
-                            const paidInfo = payMap[key] || null;
-
-                            return {
-                                id: w.id,
-                                name: w.name,
-                                role: w.role || 'Pencuci',
-                                phone: w.phone || '',
-                                join_date: w.join_date || '-',
-                                off_day: workerOffDay,
-                                off_days_count: wTarget.offDays,
-                                target_working_days: wTarget.targetWorkingDays,
-                                days_present: days,
-                                late_count: lateStats.late_count,
-                                total_late_minutes: lateStats.total_late_minutes,
-                                total_late_fine: lateStats.total_late_fine,
-                                late_details: lateStats.details,
-                                daily_rate: dailyRate,
-                                bonus_rajin: workerBonus,
-                                bonus_enabled: workerBonusEnabled,
-                                total_daily_salary: totalDailySalary,
-                                total_motor: salesData.total_motor,
-                                total_omzet: salesData.total_omzet,
-                                total_komisi_cuci: salesData.total_komisi,
-                                total_content_count: contentData.total_content_count,
-                                total_content_komisi: contentData.total_content_komisi,
-                                total_komisi: totalKomisiWorker,
-                                is_full_attendance: isFull,
-                                auto_bonus: autoBonus,
-                                total_gaji: totalGaji,
-                                is_paid: !!paidInfo,
-                                paid_record: paidInfo
-                            };
-                        });
-
-                        const payrollSummary = workerFilterKey
-                            ? allPayrollSummary.filter(p => (p.name || '').toLowerCase().trim() === workerFilterKey)
-                            : allPayrollSummary;
-                        const filteredLateRows = workerFilterKey
-                            ? allLateRows.filter(r => (r.worker_name || '').toLowerCase().trim() === workerFilterKey)
-                            : allLateRows;
-
-                        let grandTotalGajiKehadiran = 0;
-                        let grandTotalGajiBersih = 0;
-                        let grandTotalHariHadir = 0;
-                        let grandTotalBonus = 0;
-                        let grandTotalLateFine = 0;
-                        let grandTotalLateCount = 0;
-                        payrollSummary.forEach(p => {
-                            grandTotalHariHadir += p.days_present;
-                            grandTotalGajiKehadiran += p.total_daily_salary;
-                            grandTotalBonus += p.auto_bonus;
-                            grandTotalLateFine += p.total_late_fine;
-                            grandTotalLateCount += p.late_count;
-                            grandTotalGajiBersih += p.total_gaji;
-                        });
-
-                        // 5. Ambil data akun kas beserta saldo terkini untuk pilihan pembayaran gaji
-                        getAccountsWithSaldo(db, 'id ASC').then(({ accounts: accRows, saldoMap }) => {
-                            const accountOptions = (accRows && accRows.length > 0)
-                                ? accRows
-                                : [
-                                    { name: 'Kas Kecil', type: 'Kas', saldo: saldoMap['Kas Kecil'] || 0 },
-                                    { name: 'Kas Besar', type: 'Kas', saldo: saldoMap['Kas Besar'] || 0 }
-                                ];
-                            const accountList = accountOptions.map(a => a.name);
-
-                            // 6. Ambil rincian transaksi cuci untuk tab detail (dari sale_commissions)
-                            const detailSql = `
-                                SELECT sc.id, sc.date, COALESCE(s.customer_name, 'Pelanggan') as customer_name, 
-                                       sc.license_plate, COALESCE(NULLIF(TRIM(sc.motor_name), ''), s.motor_name, '') as motor_name,
-                                       sc.service_name, sc.price, sc.worker_name, 
-                                       COALESCE(s.admin_name, 'Kasir') as admin_name, 
-                                       COALESCE(s.akun_kas, 'Kas Kecil') as akun_kas, sc.commission
-                                FROM sale_commissions sc
-                                LEFT JOIN sales s ON sc.sale_id = s.id
-                                ${whereClauseComm}
-                                ORDER BY datetime(sc.date) DESC, sc.id DESC
-                            `;
-                            db.all(detailSql, paramsComm, (errDet, trxDetails) => {
-                                res.render('komisi', {
-                                    workers: workerList,
-                                    payrollSummary,
-                                    workerSummary: workerSummary || [],
-                                    trxDetails: trxDetails || [],
-                                    contentRows: contentList,
-                                    accounts: accountList,
-                                    accountOptions,
-                                    accountSaldoMap: saldoMap,
-                                    from,
-                                    to,
-                                    activeTab,
-                                    selectedWorker: worker || 'all',
-                                    grandTotalMotor,
-                                    grandTotalOmzet,
-                                    grandTotalKomisi,
-                                    grandTotalKomisiCuci,
-                                    grandTotalContentCount,
-                                    grandTotalContentKomisi,
-                                    grandTotalHariHadir,
-                                    grandTotalGajiKehadiran,
-                                    grandTotalBonus,
-                                    grandTotalLateFine,
-                                    grandTotalLateCount,
-                                    grandTotalGajiBersih,
-                                    allLateRows: filteredLateRows,
-                                    lateRules: payrollSettings,
-                                    targetWorkingDays,
-                                    totalCalendarDays,
-                                    offDays,
-                                    fullBonusNominal,
-                                    fullBonusEnabled,
-                                    adminContentCommission,
-                                    todayStr,
-                                    successMsg: req.query.paid
-                                        ? 'Pembayaran gaji berhasil dicatat dan masuk ke pengeluaran kas!'
-                                        : (req.query.konten_saved ? 'Komisi upload konten berhasil ditambahkan ke rekap & slip gaji!' : (req.query.msg || null))
-                                });
-                            });
-                        }).catch(errAcc => res.status(500).send('DB error'));
-                    });
-                });
-            });
-        });
-    });
+    } catch (err) { payrollError(res, err); }
 });
 
 // Saklar cepat ON/OFF Bonus Masuk Full per akun karyawan dari halaman Gaji & Komisi
@@ -3761,13 +3363,18 @@ app.post('/komisi/worker-bonus-toggle', requireOwner, (req, res) => {
 });
 
 // Input Komisi Upload Konten Admin (Rp 10.000/konten) oleh Owner
-app.post('/komisi/konten/add', requireOwner, (req, res) => {
+async function pastLastDay(workerName, day) {
+    return db.readCommitted(tx => tx.get('SELECT id FROM workers WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) AND resigned_on < ?', [workerName, day]));
+}
+
+app.post('/komisi/konten/add', requireOwner, async (req, res) => {
     const { worker_name, date, content_count, rate, title, period_from, period_to } = req.body;
     if (!worker_name || !worker_name.trim()) {
         return res.status(400).send('Validasi gagal: Nama Admin/Staf wajib dipilih. <a href="/komisi">Kembali</a>');
     }
     const cleanDate = (date && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) ? date.trim() : getWitaTime().toISOString().slice(0, 10);
     const countNum = Math.max(1, parseInt(content_count, 10) || 1);
+    if (await pastLastDay(worker_name, cleanDate)) return res.status(400).send('Tanggal komisi melewati hari terakhir kerja.');
     const rateNum = parseRupiah(rate);
     const finalRate = (!isNaN(rateNum) && rateNum >= 0) ? rateNum : 10000;
     const totalComm = countNum * finalRate;
@@ -3801,275 +3408,38 @@ app.post('/komisi/konten/delete', requireOwner, (req, res) => {
 });
 
 // Route - Bayar Gaji Karyawan (Simpan ke payroll_records, catat ke expenses, dan catat jurnal kas keluar)
-app.post('/payroll/pay', requireOwner, (req, res) => {
-    const { 
-        worker_name, 
-        period_from, 
-        period_to, 
-        days_present, 
-        daily_rate, 
-        total_daily_salary, 
-        total_motor, 
-        total_content_count,
-        total_commission, 
-        bonus, 
-        kasbon, 
-        late_count,
-        late_minutes,
-        late_fine,
-        total_paid, 
-        akun_kas, 
-        notes 
-    } = req.body;
-
-    if (!worker_name || !worker_name.trim()) {
-        return res.status(400).send('Validasi gagal: Nama karyawan wajib. <a href="/komisi">Kembali</a>');
-    }
-    if (!period_from || !period_to) {
-        return res.status(400).send('Validasi gagal: Periode gaji wajib diisi. <a href="/komisi">Kembali</a>');
-    }
-
-    const cleanNum = (v) => { const n = parseRupiah(v || 0); return Number.isFinite(n) ? n : 0; };
-    const numBonus = Math.max(0, cleanNum(bonus));
-    const numKasbon = Math.max(0, cleanNum(kasbon));
-    const numLateCount = Math.max(0, parseInt(late_count || '0', 10) || 0);
-    const numLateMinutes = Math.max(0, parseInt(late_minutes || '0', 10) || 0);
-    const numLateFine = Math.max(0, cleanNum(late_fine));
-    const numTotalPaid = parseRupiah(total_paid);
-    if (isNaN(numTotalPaid) || numTotalPaid < 0) {
-        return res.status(400).send('Validasi gagal: Total pembayaran gaji tidak valid (tidak boleh negatif). <a href="/komisi">Kembali</a>');
-    }
-    const numDailySalary = Math.max(0, cleanNum(total_daily_salary));
-    const numCommission = Math.max(0, cleanNum(total_commission));
-    const numDays = Math.max(0, parseInt(days_present, 10) || 0);
-    const numRate = Math.max(0, cleanNum(daily_rate));
-    const numTotalMotor = Math.max(0, parseInt(total_motor, 10) || 0);
-    const numTotalContent = Math.max(0, parseInt(total_content_count, 10) || 0);
-    let account = (akun_kas && String(akun_kas).trim()) ? String(akun_kas).trim() : 'Kas Kecil';
-    const currentUser = req.session.user ? req.session.user.username : 'owner';
-
-    // Validasi akun kas valid & eksekusi pembayaran gaji dalam satu transaksi atomik
-    db.all("SELECT name FROM accounts", async (errAcc, accRows) => {
-        try {
-            const validAccNames = new Set((accRows || []).map(a => a.name));
-            if (!validAccNames.has(account)) account = 'Kas Kecil';
-
-            const komisiUnitLabel = numTotalContent > 0
-                ? (numTotalMotor > 0 ? `${numTotalMotor} motor, ${numTotalContent} konten` : `${numTotalContent} konten`)
-                : `${numTotalMotor} motor`;
-            const lateNotePart = numLateFine > 0 ? `, Denda telat: -Rp ${numLateFine.toLocaleString('id-ID')}` : '';
-            const desc = `Gaji & Komisi: ${worker_name.trim()} (${numDays} hari hadir, ${komisiUnitLabel}${lateNotePart}) - Periode ${period_from} s/d ${period_to}`;
-
-            await db.runTransaction(async (tx) => {
-                const existingPaid = await tx.get(
-                    `SELECT id FROM payroll_records
-                     WHERE LOWER(TRIM(worker_name)) = LOWER(TRIM(?))
-                       AND date(period_from) = date(?)
-                       AND date(period_to) = date(?)
-                       AND status = 'paid'
-                     LIMIT 1`,
-                    [worker_name.trim(), period_from, period_to]
-                );
-                if (existingPaid) {
-                    const errDup = new Error(`Validasi gagal: Gaji ${worker_name.trim()} untuk periode ${period_from} s/d ${period_to} sudah dibayar sebelumnya.`);
-                    errDup.statusCode = 400;
-                    throw errDup;
-                }
-
-                const currentSaldo = await getAccountSaldo(tx, account);
-                if (numTotalPaid > 0 && currentSaldo < numTotalPaid) {
-                    const errSaldo = new Error(`Validasi gagal: Saldo ${account} tidak mencukupi (Saldo: Rp ${currentSaldo.toLocaleString('id-ID')}, Dibutuhkan: Rp ${numTotalPaid.toLocaleString('id-ID')}). Silakan transfer kas terlebih dahulu di menu Laporan / Akun.`);
-                    errSaldo.statusCode = 400;
-                    throw errSaldo;
-                }
-
-                const txDate = getCurrentUtcSqlTimestamp();
-                // 1. Catat ke tabel expenses (kategori 'Gaji')
-                const expRes = await tx.run(
-                    "INSERT INTO expenses (category, amount, description, photo, admin_name, date) VALUES (?, ?, ?, ?, ?, ?)",
-                    ['Gaji', numTotalPaid, desc, null, currentUser, txDate]
-                );
-                const expenseId = expRes ? expRes.lastID : null;
-
-                // 2. Catat ke pembukuan jurnal umum (double-entry bookkeeping) jika nominal > 0
-                if (numTotalPaid > 0) {
-                    await recordDoubleEntryJournal(tx, {
-                        date: txDate,
-                        description: `Beban Gaji & Komisi: ${worker_name.trim()} ← ${account}`,
-                        debitAccount: 'Biaya',
-                        creditAccount: account,
-                        amount: numTotalPaid
-                    });
-                }
-
-                // 3. Simpan ke payroll_records (simpan paid_at dalam UTC konsisten dengan journals/expenses)
-                await tx.run(
-                    `INSERT INTO payroll_records (
-                        worker_name, period_from, period_to, days_present, daily_rate, 
-                        total_daily_salary, total_motor, total_commission, bonus, kasbon, 
-                        late_count, late_minutes, late_fine,
-                        total_paid, status, paid_at, paid_by, akun_kas, expense_id, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
-                    [
-                        worker_name.trim(), period_from, period_to, numDays, numRate, 
-                        numDailySalary, numTotalMotor, numCommission, numBonus, numKasbon, 
-                        numLateCount, numLateMinutes, numLateFine,
-                        numTotalPaid, txDate, currentUser, account, expenseId, notes || ''
-                    ]
-                );
-            });
-
-            try { await cloudSync.uploadDbNow(); } catch (errSync) { console.error('[Payroll] uploadDbNow error:', errSync.message); }
-            res.redirect(`/komisi?from=${period_from}&to=${period_to}&tab=payroll&paid=1`);
-        } catch (errTx) {
-            if (errTx && errTx.statusCode === 400) {
-                return res.status(400).send(`${errTx.message} <a href="/komisi">Kembali</a>`);
-            }
-            console.error('[Payroll transaction error]', errTx);
-            return res.status(500).send('Gagal menyimpan pembayaran gaji: ' + errTx.message + ' <a href="/komisi">Kembali</a>');
-        }
-    });
+app.post('/payroll/pay', requireOwner, async (req, res) => {
+    try {
+        await db.runTransaction(async tx => paySalary(tx, req.body, await getPayrollSettings(tx), req.session.user.username,
+            { getAccountSaldo, recordDoubleEntryJournal, getCurrentUtcSqlTimestamp }));
+        try { await cloudSync.uploadDbNow(); } catch (e) { console.error('[Payroll] uploadDbNow error:', e.message); }
+        res.redirect('/komisi?from=' + req.body.period_from + '&to=' + req.body.period_to + '&tab=payroll&paid=1');
+    } catch (err) { payrollError(res, err); }
 });
 
-// Route - Print Slip Gaji & Komisi Karyawan (Khusus Owner)
 app.get('/komisi/slip/:workerName', requireOwner, async (req, res) => {
-    const workerName = req.params.workerName;
-    let { from, to, bonus, kasbon, late_fine } = req.query;
-    const nowWita = getWitaTime();
-    const defPeriod = getDefaultPayrollPeriod(nowWita);
-    if (!from) from = defPeriod.from;
-    if (!to) to = defPeriod.to;
-
-    const payrollSettings = await getPayrollSettings();
-
-    db.get("SELECT * FROM workers WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))", [workerName], (errW, worker) => {
-        const dailyRate = worker ? (worker.daily_salary || 0) : 0;
-        const workerPhone = worker ? (worker.phone || '') : '';
-        const workerOffDay = worker ? normalizeOffDay(worker.off_day) : '';
-
-        // Hitung hari hadir & rincian keterlambatan dari absensi masuk
-        db.all(`SELECT id, date, time, type, late_fine_waived, late_fine_note FROM attendance 
-                WHERE LOWER(TRIM(COALESCE(NULLIF(TRIM(worker_name), ''), username))) = LOWER(TRIM(?))
-                AND date(date) >= date(?) AND date(date) <= date(?) AND type = 'masuk'
-                ORDER BY date ASC, time ASC, id ASC`,
-            [workerName, from, to],
-            (errAtt, attRows) => {
-                const seenDays = new Set();
-                let lateCount = 0;
-                let totalLateMinutes = 0;
-                let calcLateFine = 0;
-                const lateRows = [];
-
-                (attRows || []).forEach(r => {
-                    if (seenDays.has(r.date)) return;
-                    seenDays.add(r.date);
-                    const evalLate = evaluateLateFineForAttendance(r, payrollSettings, workerOffDay);
-                    if (!evalLate.onTime) {
-                        if (!evalLate.waived) {
-                            lateCount += 1;
-                            totalLateMinutes += evalLate.lateMinutes;
-                            calcLateFine += evalLate.fineAmount;
-                        }
-                        lateRows.push({
-                            date: r.date,
-                            time: r.time,
-                            late_minutes: evalLate.lateMinutes,
-                            fine_amount: evalLate.fineAmount,
-                            raw_fine_amount: evalLate.rawFineAmount,
-                            waived: evalLate.waived,
-                            note: r.late_fine_note || ''
-                        });
-                    }
-                });
-
-                const daysPresent = seenDays.size;
-                const totalDailySalary = daysPresent * dailyRate;
-
-                const { totalCalendarDays, offDays, targetWorkingDays } = computeAttendanceTarget(from, to, workerOffDay);
-                const { fullBonusNominal } = payrollSettings;
-                const workerBonusEnabled = worker ? (Number(worker.bonus_enabled) === 1) : false;
-                const isFullAttendance = workerBonusEnabled && (daysPresent >= targetWorkingDays) && (totalCalendarDays >= 14);
-
-                // Ambil rincian pengerjaan motor (dari sale_commissions WITA)
-                const sql = `
-                    SELECT sc.sale_id as id, sc.date, COALESCE(s.customer_name, 'Pelanggan') as customer_name, 
-                           sc.license_plate, COALESCE(NULLIF(TRIM(sc.motor_name), ''), s.motor_name, '') as motor_name,
-                           sc.service_name, sc.price, sc.commission
-                    FROM sale_commissions sc
-                    LEFT JOIN sales s ON sc.sale_id = s.id
-                    WHERE LOWER(TRIM(sc.worker_name)) = LOWER(TRIM(?)) AND date(datetime(sc.date, '+8 hours')) >= date(?) AND date(datetime(sc.date, '+8 hours')) <= date(?)
-                    ORDER BY datetime(sc.date) ASC, sc.id ASC
-                `;
-                db.all(sql, [workerName, from, to], (err, rows) => {
-                    let totalKomisi = 0;
-                    let totalOmzet = 0;
-                    (rows || []).forEach(r => {
-                        totalKomisi += (r.commission || 0);
-                        totalOmzet += (r.price || 0);
-                    });
-
-                    // Ambil rincian komisi upload konten admin dalam periode
-                    db.all(
-                        `SELECT * FROM content_commissions WHERE LOWER(TRIM(worker_name)) = LOWER(TRIM(?)) AND date(date) >= date(?) AND date(date) <= date(?) ORDER BY date ASC, id ASC`,
-                        [workerName, from, to],
-                        (errKon, contentRows) => {
-                            let totalContentCount = 0;
-                            let totalContentKomisi = 0;
-                            (contentRows || []).forEach(c => {
-                                totalContentCount += Number(c.content_count || 0);
-                                totalContentKomisi += Number(c.total_commission || 0);
-                            });
-
-                            const workerBonus = (worker && worker.bonus_rajin !== undefined && worker.bonus_rajin !== null && !isNaN(worker.bonus_rajin)) ? worker.bonus_rajin : fullBonusNominal;
-                            let defaultBonus = isFullAttendance ? workerBonus : 0;
-                            const numBonus = (bonus !== undefined && bonus !== null && String(bonus).trim() !== '') 
-                                ? parseRupiah(bonus || 0) 
-                                : defaultBonus;
-                            const numKasbon = parseRupiah(kasbon || 0);
-                            const numLateFine = (late_fine !== undefined && late_fine !== null && String(late_fine).trim() !== '')
-                                ? (parseRupiah(late_fine || 0) || 0)
-                                : calcLateFine;
-                            const grandTotalGaji = Math.max(0, totalDailySalary + totalKomisi + totalContentKomisi + numBonus - numKasbon - numLateFine);
-
-                            res.render('komisi-slip', {
-                                layout: false,
-                                workerName,
-                                workerRole: worker ? (worker.role || 'Pencuci') : 'Pencuci',
-                                workerPhone,
-                                workerOffDay,
-                                from,
-                                to,
-                                daysPresent,
-                                lateCount,
-                                totalLateMinutes,
-                                lateFine: numLateFine,
-                                lateRows,
-                                lateRules: payrollSettings,
-                                targetWorkingDays,
-                                totalCalendarDays,
-                                offDays,
-                                isFullAttendance,
-                                fullBonusEnabled: workerBonusEnabled,
-                                dailyRate,
-                                totalDailySalary,
-                                rows: rows || [],
-                                totalMotor: (rows || []).length,
-                                totalKomisi,
-                                totalOmzet,
-                                contentRows: contentRows || [],
-                                totalContentCount,
-                                totalContentKomisi,
-                                bonus: numBonus,
-                                kasbon: numKasbon,
-                                grandTotalGaji,
-                                printedAt: new Date()
-                            });
-                        }
-                    );
-                });
-            }
-        );
-    });
+    const defaults = getDefaultPayrollPeriod(getWitaTime());
+    const from = req.query.from || defaults.from, to = req.query.to || defaults.to;
+    try {
+        const report = await db.readCommitted(async tx => payrollReport(tx, from, to, req.params.workerName, await getPayrollSettings(tx)));
+        const p = report.payrollSummary.find(row => row.name.toLowerCase().trim() === req.params.workerName.toLowerCase().trim());
+        if (!p) return res.status(404).send('Karyawan tidak ditemukan pada periode ini.');
+        const adjustment = (field, value) => p.payments.length || !req.query[field] ? value : parseRupiah(req.query[field]) || 0;
+        const bonus = adjustment('bonus', p.auto_bonus);
+        const kasbon = adjustment('kasbon', p.kasbon);
+        const lateFine = adjustment('late_fine', p.total_late_fine);
+        const grandTotalGaji = Math.max(0, p.total_daily_salary + p.total_komisi + bonus - kasbon - lateFine);
+        res.render('komisi-slip', {
+            layout:false, from, to, workerName:p.name, workerRole:p.role, workerPhone:p.phone, workerOffDay:p.off_day,
+            daysPresent:p.days_present, lateCount:p.late_count, totalLateMinutes:p.total_late_minutes, lateFine,
+            lateRows:p.late_details, lateRules:report.lateRules, targetWorkingDays:p.target_working_days,
+            totalCalendarDays:p.calendar_days, offDays:p.off_days_count, isFullAttendance:p.is_full_attendance,
+            fullBonusEnabled:p.bonus_enabled, dailyRate:p.daily_rate, totalDailySalary:p.total_daily_salary,
+            rows:report.trxDetails.reverse(), totalMotor:p.total_motor, totalKomisi:p.total_komisi_cuci, totalOmzet:p.total_omzet,
+            contentRows:report.contentRows.reverse(), totalContentCount:p.total_content_count, totalContentKomisi:p.total_content_komisi,
+            bonus, kasbon, grandTotalGaji, printedAt:new Date(), payroll:p
+        });
+    } catch (err) { payrollError(res, err); }
 });
 
 // Routes - Reports (Owner Only) Phase 6 formal: filter, pagination, ledger, P&L breakdown, neraca

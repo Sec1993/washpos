@@ -568,6 +568,27 @@ db.serialize(() => {
         WHERE s.id NOT IN (SELECT DISTINCT sale_id FROM sale_commissions) AND s.worker_name IS NOT NULL AND s.worker_name != ''
     `);
 
+    // Hari kerja terakhir (inklusif, WITA). NULL berarti aktif.
+    db.run("ALTER TABLE workers ADD COLUMN resigned_on TEXT", err => {
+        if (err && !err.message.includes('duplicate column name')) throw err;
+        // Koreksi awal yang disetujui owner. Hanya saat kolom pertama kali ditambahkan
+        // di Render. Jangan terapkan lagi setelah perubahan status di Master.
+        if (err || !process.env.RENDER_GIT_COMMIT) return;
+        db.run(`UPDATE workers SET resigned_on = '2026-12-23'
+            WHERE id = 11 AND resigned_on IS NULL AND EXISTS (
+                SELECT 1 FROM payroll_records p JOIN expenses e ON e.id = p.expense_id
+                WHERE p.id = 4 AND p.expense_id = 6 AND p.worker_name = workers.name
+                AND p.period_from = '2026-12-01' AND p.period_to = '2026-12-23'
+                AND p.status = 'paid' AND e.amount = p.total_paid
+            ) AND NOT EXISTS (
+                SELECT 1 FROM (
+                    SELECT date(date) AS day, COALESCE(NULLIF(TRIM(worker_name),''),username) AS person FROM attendance
+                    UNION ALL SELECT date(date,'+8 hours'),worker_name FROM sale_commissions
+                    UNION ALL SELECT date(date),worker_name FROM content_commissions
+                ) WHERE LOWER(TRIM(person)) = LOWER(TRIM(workers.name)) AND day > '2026-12-23'
+            )`, err => { if (err) throw err; });
+    });
+
     // Seed default owner account if no users exist
     db.get("SELECT COUNT(*) as count FROM users", (err, row) => {
         if (row && row.count === 0) {
